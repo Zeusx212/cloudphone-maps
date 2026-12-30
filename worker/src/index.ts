@@ -618,6 +618,57 @@ export default {
       return jsonResponse({ code, route: JSON.parse(raw) });
     }
 
+    // ---------- Beam (Phone-to-Phone Text/List/Link Inbox) ----------
+    if (request.method === "POST" && reqUrl.pathname === "/beam/send") {
+      let body: { title?: string; text?: string; kind?: string; burnAfterRead?: boolean };
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return jsonResponse({ error: "Invalid JSON body." }, 400);
+      }
+      const text = (body.text || "").trim();
+      const title = (body.title || "").trim().slice(0, 60);
+      if (!text) return jsonResponse({ error: "Enter text or a list to send." }, 400);
+      if (text.length > 8000) return jsonResponse({ error: "Text is too long (max 8,000 chars)." }, 400);
+
+      const allowedKinds = new Set(["note", "list", "link", "phone", "maps"]);
+      const kind = body.kind && allowedKinds.has(body.kind) ? body.kind : "note";
+      const burnAfterRead = Boolean(body.burnAfterRead);
+
+      let code = "";
+      for (let i = 0; i < 12; i++) {
+        const candidate = String(1000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 9000));
+        if (!(await env.SYNC_KV.get(`beam:${candidate}`))) {
+          code = candidate;
+          break;
+        }
+      }
+      if (!code) return jsonResponse({ error: "Could not allocate a 4-digit code. Retry." }, 503);
+
+      const item = {
+        code,
+        title,
+        text,
+        kind,
+        burnAfterRead,
+        createdAt: Date.now(),
+      };
+      await env.SYNC_KV.put(`beam:${code}`, JSON.stringify(item), { expirationTtl: TTL_SECONDS });
+      return jsonResponse({ code, expiresInSeconds: TTL_SECONDS, item });
+    }
+
+    const beamMatch = reqUrl.pathname.match(/^\/beam\/(\d{4})$/);
+    if (request.method === "GET" && beamMatch) {
+      const code = beamMatch[1];
+      const raw = await env.SYNC_KV.get(`beam:${code}`);
+      if (!raw) return jsonResponse({ error: "Code expired, already read, or not found." }, 404);
+      const item = JSON.parse(raw) as { burnAfterRead?: boolean };
+      if (item.burnAfterRead) {
+        await env.SYNC_KV.delete(`beam:${code}`);
+      }
+      return jsonResponse({ code, item });
+    }
+
     return jsonResponse({ error: "Not found." }, 404);
   },
 };
