@@ -987,6 +987,13 @@ function renderHomeView(body: HTMLElement): void {
       : "";
 
   body.innerHTML = `
+    <button type="button" class="item-btn hero-btn" data-focusable data-focus-id="home-import" data-action="import">
+      <span class="item-content">
+        <span class="item-main">Import Route</span>
+        <span class="item-sub">4-digit code or Google link</span>
+      </span>
+    </button>
+
     <button type="button" class="item-btn" data-focusable data-focus-id="home-from" data-action="pick-from">
       <span class="item-icon">${uiIcon("from")}</span>
       <span class="item-content">
@@ -1013,7 +1020,7 @@ function renderHomeView(body: HTMLElement): void {
       </span>
     </button>
 
-    <button type="button" class="item-btn primary-btn" data-focusable data-focus-id="home-go" data-action="go" ${isRouting ? 'aria-disabled="true"' : ""}>
+    <button type="button" class="item-btn secondary-cta" data-focusable data-focus-id="home-go" data-action="go" ${isRouting ? 'aria-disabled="true"' : ""}>
       ${esc(goLabel)}
     </button>
 
@@ -1021,8 +1028,8 @@ function renderHomeView(body: HTMLElement): void {
     <div class="quick-grid">
       <button type="button" class="grid-btn" data-focusable data-focus-id="q-saved" data-action="saved">${uiIcon("star")}<span>Saved</span></button>
       <button type="button" class="grid-btn" data-focusable data-focus-id="q-swap" data-action="swap">${uiIcon("swap")}<span>Swap</span></button>
-      <button type="button" class="grid-btn" data-focusable data-focus-id="q-import" data-action="import"><span>Import</span></button>
       <button type="button" class="grid-btn" data-focusable data-focus-id="q-browse" data-action="browse">${uiIcon("map")}<span>Map</span></button>
+      <button type="button" class="grid-btn" data-focusable data-focus-id="q-keys" data-action="help"><span>Keys</span></button>
     </div>
 
     ${recentHtml}

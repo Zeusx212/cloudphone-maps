@@ -186,6 +186,38 @@ input {
   cursor: pointer;
 }
 
+.item-btn.hero-btn {
+  justify-content: center;
+  min-height: 52px;
+  padding: 6px 8px;
+  background: var(--accent-strong);
+  border: 3px solid var(--accent);
+  gap: 8px;
+}
+
+.item-btn.hero-btn .item-content {
+  flex: 0 1 auto;
+  text-align: center;
+  align-items: center;
+}
+
+.item-btn.hero-btn .item-main {
+  font-family: "Roboto Condensed", "Roboto", Arial, sans-serif;
+  font-size: 17pt;
+  font-weight: 900;
+  color: #ffffff;
+}
+
+.item-btn.hero-btn .item-sub {
+  font-size: 11pt;
+  color: #dcebff;
+}
+
+.item-btn.hero-btn.is-focused {
+  background: #0041c4 !important;
+  border-color: var(--focus) !important;
+}
+
 .item-btn.primary-btn {
   justify-content: center;
   background: var(--accent-strong);
@@ -193,6 +225,15 @@ input {
   font-family: "Roboto Condensed", "Roboto", Arial, sans-serif;
   font-weight: 900;
   min-height: 38px;
+}
+
+.item-btn.secondary-cta {
+  justify-content: center;
+  background: #12315a;
+  border-color: #3d79c4;
+  font-family: "Roboto Condensed", "Roboto", Arial, sans-serif;
+  font-weight: 900;
+  min-height: 36px;
 }
 
 .item-btn.danger-btn {
@@ -888,6 +929,19 @@ input {
   .status-banner,
   .modal-msg {
     font-size: 8.5pt;
+  }
+
+  .item-btn.hero-btn {
+    min-height: 30px;
+    padding: 3px 4px;
+  }
+
+  .item-btn.hero-btn .item-main {
+    font-size: 11pt;
+  }
+
+  .item-btn.hero-btn .item-sub {
+    display: none;
   }
 
   .item-btn,
