@@ -1,3 +1,4 @@
+import { getSyncApiBase } from "./config";
 import type { MapStyle, Place, RouteData } from "./types";
 
 const TILE_SIZE = 256;
@@ -10,6 +11,7 @@ export interface MapState {
   lon: number;
   zoom: number;
   style: MapStyle;
+  useGoogleStatic: boolean;
   route: RouteData | null;
   focusPin: Place | null;
   highlightedStep: { lat: number; lon: number; label: string } | null;
@@ -115,6 +117,7 @@ function computeScaleBar(lat: number, zoom: number): { label: string; px: number
 export class MapRenderer {
   private root: HTMLElement;
   private tileLayer: HTMLElement;
+  private staticImg: HTMLImageElement;
   private svgLayer: SVGSVGElement;
   private scaleEl: HTMLElement;
   private tilePool = new Map<string, HTMLImageElement>();
@@ -126,6 +129,7 @@ export class MapRenderer {
 
     this.root.innerHTML = `
       <div class="map-tiles" aria-hidden="true"></div>
+      <img class="map-static-img" alt="" aria-hidden="true" />
       <svg class="map-svg" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"></svg>
       <div class="map-crosshair" aria-hidden="true"></div>
       <div class="map-scale" aria-hidden="true">
@@ -135,6 +139,7 @@ export class MapRenderer {
     `;
 
     this.tileLayer = this.root.querySelector(".map-tiles") as HTMLElement;
+    this.staticImg = this.root.querySelector(".map-static-img") as HTMLImageElement;
     this.svgLayer = this.root.querySelector(".map-svg") as SVGSVGElement;
     this.scaleEl = this.root.querySelector(".map-scale") as HTMLElement;
     this.render();
@@ -191,7 +196,52 @@ export class MapRenderer {
 
   render(): void {
     const { width, height } = this.getViewportSize();
-    const { lat, lon, zoom, style } = this.state;
+    const { lat, lon, zoom, style, useGoogleStatic, route, focusPin, highlightedStep } = this.state;
+    const relay = getSyncApiBase();
+
+    if (useGoogleStatic && relay) {
+      // Google Static Maps mode (100% ToS-compliant: Google route rendered on Google map!)
+      this.tileLayer.style.display = "none";
+      this.svgLayer.style.display = "none";
+      this.staticImg.style.display = "block";
+
+      const params = new URLSearchParams({
+        lat: lat.toFixed(6),
+        lon: lon.toFixed(6),
+        zoom: String(zoom),
+        w: String(Math.min(400, width)),
+        h: String(Math.min(400, height)),
+      });
+      if (route) {
+        if (route.encodedPolyline && route.encodedPolyline.length < 3400) {
+          params.set("path", route.encodedPolyline);
+        }
+        params.set("a", `${route.from.lat.toFixed(6)},${route.from.lon.toFixed(6)}`);
+        params.set("b", `${route.to.lat.toFixed(6)},${route.to.lon.toFixed(6)}`);
+      } else if (focusPin) {
+        params.set("pin", `${focusPin.lat.toFixed(6)},${focusPin.lon.toFixed(6)}`);
+      }
+      if (highlightedStep) {
+        params.set("step", `${highlightedStep.lat.toFixed(6)},${highlightedStep.lon.toFixed(6)}`);
+      }
+      const nextSrc = `${relay}/gmaps/static?${params.toString()}`;
+      if (this.staticImg.dataset.lastSrc !== nextSrc) {
+        this.staticImg.dataset.lastSrc = nextSrc;
+        this.staticImg.src = nextSrc;
+      }
+
+      const scale = computeScaleBar(lat, zoom);
+      const labelEl = this.scaleEl.querySelector(".map-scale-label") as HTMLElement;
+      const barEl = this.scaleEl.querySelector(".map-scale-bar") as HTMLElement;
+      labelEl.textContent = scale.label;
+      barEl.style.width = `${scale.px}px`;
+      return;
+    }
+
+    this.staticImg.style.display = "none";
+    this.tileLayer.style.display = "block";
+    this.svgLayer.style.display = "block";
+
     const centerPx = latLonToWorldPx(lat, lon, zoom);
     const topLeftX = centerPx.x - width / 2;
     const topLeftY = centerPx.y - height / 2;

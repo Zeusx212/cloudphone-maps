@@ -1,12 +1,17 @@
 /**
- * Cloud Phone Maps Sync Relay (Cloudflare Worker + KV)
- * - Expands shortened Google Maps links (maps.app.goo.gl / goo.gl/maps) server-side
- * - Parses origin, destination, coordinates, and travel mode
- * - Stores under a 4-digit numeric code (24h TTL) for effortless HMD 110 4G keypad entry
+ * Cloud Phone Maps Sync Relay + Google Maps Proxy (Cloudflare Worker + KV)
+ * 1) Expands shortened Google Maps links (maps.app.goo.gl / goo.gl/maps) server-side
+ * 2) Stores 4-digit numeric codes (24h TTL) for effortless HMD 110 4G keypad entry
+ * 3) Optional Google Maps Platform proxy using secret GOOGLE_MAPS_API_KEY:
+ *    - GET  /gmaps/status
+ *    - GET  /gmaps/geocode?q=...
+ *    - POST /gmaps/route  (Routes API v2 Essentials - TRAFFIC_UNAWARE)
+ *    - GET  /gmaps/static (Maps Static API Essentials PNG)
  */
 
 export interface Env {
   SYNC_KV: KVNamespace;
+  GOOGLE_MAPS_API_KEY?: string;
 }
 
 interface ParsedEndpoint {
@@ -35,10 +40,10 @@ const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Headers": "Content-Type, Accept",
 };
 
-function jsonResponse(data: unknown, status = 200): Response {
+function jsonResponse(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json; charset=utf-8", ...CORS_HEADERS },
+    headers: { "Content-Type": "application/json; charset=utf-8", ...CORS_HEADERS, ...extraHeaders },
   });
 }
 
@@ -166,7 +171,12 @@ function parseGoogleMapsUrl(rawUrl: string): ParsedRoute | null {
   if (placeMatch && atMatch) {
     return {
       from: null,
-      to: { raw: safeDecode(placeMatch[1]), query: safeDecode(placeMatch[1]), lat: Number(atMatch[1]), lon: Number(atMatch[2]) },
+      to: {
+        raw: safeDecode(placeMatch[1]),
+        query: safeDecode(placeMatch[1]),
+        lat: Number(atMatch[1]),
+        lon: Number(atMatch[2]),
+      },
       mode,
       isShortLink: false,
       originalUrl: rawUrl,
@@ -191,6 +201,80 @@ async function generateCode(kv: KVNamespace): Promise<string> {
   throw new Error("Could not allocate a free 4-digit code.");
 }
 
+function decodePolyline(encoded: string): Array<[number, number]> {
+  const coords: Array<[number, number]> = [];
+  let index = 0;
+  let lat = 0;
+  let lng = 0;
+
+  while (index < encoded.length) {
+    let result = 0;
+    let shift = 0;
+    let b: number;
+    do {
+      b = encoded.charCodeAt(index++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20 && index < encoded.length);
+    const dlat = (result & 1) ? ~(result >> 1) : result >> 1;
+    lat += dlat;
+
+    result = 0;
+    shift = 0;
+    do {
+      b = encoded.charCodeAt(index++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20 && index < encoded.length);
+    const dlng = (result & 1) ? ~(result >> 1) : result >> 1;
+    lng += dlng;
+
+    coords.push([lng / 1e5, lat / 1e5]);
+  }
+  return coords;
+}
+
+function parseGoogleDurationSeconds(value?: string): number {
+  if (!value) return 0;
+  const m = value.match(/^(\d+(?:\.\d+)?)s$/);
+  return m ? Math.round(Number(m[1])) : 0;
+}
+
+function mapGoogleManeuver(maneuver?: string): { type: string; modifier: string } {
+  switch (maneuver) {
+    case "DEPART":
+      return { type: "depart", modifier: "straight" };
+    case "TURN_LEFT":
+      return { type: "turn", modifier: "left" };
+    case "TURN_RIGHT":
+      return { type: "turn", modifier: "right" };
+    case "TURN_SLIGHT_LEFT":
+    case "FORK_LEFT":
+    case "RAMP_LEFT":
+      return { type: "turn", modifier: "slight left" };
+    case "TURN_SLIGHT_RIGHT":
+    case "FORK_RIGHT":
+    case "RAMP_RIGHT":
+      return { type: "turn", modifier: "slight right" };
+    case "TURN_SHARP_LEFT":
+      return { type: "turn", modifier: "sharp left" };
+    case "TURN_SHARP_RIGHT":
+      return { type: "turn", modifier: "sharp right" };
+    case "UTURN_LEFT":
+    case "UTURN_RIGHT":
+      return { type: "turn", modifier: "uturn" };
+    case "ROUNDABOUT_LEFT":
+    case "ROUNDABOUT_RIGHT":
+      return { type: "roundabout", modifier: "straight" };
+    default:
+      return { type: "continue", modifier: "straight" };
+  }
+}
+
+function isValidLatLon(lat: number, lon: number): boolean {
+  return Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     if (request.method === "OPTIONS") {
@@ -198,11 +282,217 @@ export default {
     }
 
     const reqUrl = new URL(request.url);
+    const hasGoogleKey = Boolean(env.GOOGLE_MAPS_API_KEY && env.GOOGLE_MAPS_API_KEY.trim().length > 10);
 
     if (request.method === "GET" && reqUrl.pathname === "/") {
-      return jsonResponse({ ok: true, service: "cloudphone-maps-sync" });
+      return jsonResponse({ ok: true, service: "cloudphone-maps-sync", googleMapsEnabled: hasGoogleKey });
     }
 
+    if (request.method === "GET" && reqUrl.pathname === "/gmaps/status") {
+      return jsonResponse({ enabled: hasGoogleKey }, 200, { "Cache-Control": "public, max-age=60" });
+    }
+
+    // ---------- Google Geocoding API (Essentials) ----------
+    if (request.method === "GET" && reqUrl.pathname === "/gmaps/geocode") {
+      if (!hasGoogleKey) return jsonResponse({ error: "GOOGLE_MAPS_API_KEY not configured on Worker." }, 503);
+      const q = (reqUrl.searchParams.get("q") || "").trim();
+      if (!q || q.length > 200) return jsonResponse({ error: "Provide a valid query." }, 400);
+
+      const gUrl = new URL("https://maps.googleapis.com/maps/api/geocode/json");
+      gUrl.searchParams.set("address", q);
+      gUrl.searchParams.set("language", "en");
+      gUrl.searchParams.set("key", env.GOOGLE_MAPS_API_KEY!.trim());
+
+      const r = await fetch(gUrl.toString());
+      const data = (await r.json()) as {
+        status?: string;
+        error_message?: string;
+        results?: Array<{
+          place_id?: string;
+          formatted_address?: string;
+          address_components?: Array<{ short_name?: string; long_name?: string; types?: string[] }>;
+          geometry?: { location?: { lat?: number; lng?: number } };
+        }>;
+      };
+      if (!r.ok || (data.status !== "OK" && data.status !== "ZERO_RESULTS")) {
+        return jsonResponse({ error: data.error_message || `Geocoding failed (${data.status || r.status})` }, 502);
+      }
+
+      const places = (data.results ?? []).slice(0, 6).map((item, idx) => {
+        const lat = item.geometry?.location?.lat ?? 0;
+        const lng = item.geometry?.location?.lng ?? 0;
+        const formatted = item.formatted_address || q;
+        const parts = formatted.split(",").map((s) => s.trim()).filter(Boolean);
+        const name = parts[0] || formatted;
+        const subtitle = parts.slice(1).join(", ") || "Google Maps";
+        return {
+          id: `g_${item.place_id || idx}`,
+          name,
+          subtitle,
+          lat,
+          lon: lng,
+        };
+      });
+
+      return jsonResponse({ places }, 200, { "Cache-Control": "public, max-age=3600" });
+    }
+
+    // ---------- Google Routes API v2 (Essentials: TRAFFIC_UNAWARE) ----------
+    if (request.method === "POST" && reqUrl.pathname === "/gmaps/route") {
+      if (!hasGoogleKey) return jsonResponse({ error: "GOOGLE_MAPS_API_KEY not configured on Worker." }, 503);
+      let body: {
+        from?: { lat?: number; lon?: number };
+        to?: { lat?: number; lon?: number };
+        mode?: "driving" | "foot" | "bike";
+      };
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return jsonResponse({ error: "Invalid JSON body." }, 400);
+      }
+      const fLat = Number(body.from?.lat);
+      const fLon = Number(body.from?.lon);
+      const tLat = Number(body.to?.lat);
+      const tLon = Number(body.to?.lon);
+      if (!isValidLatLon(fLat, fLon) || !isValidLatLon(tLat, tLon)) {
+        return jsonResponse({ error: "Invalid origin or destination coordinates." }, 400);
+      }
+
+      const travelMode = body.mode === "foot" ? "WALK" : body.mode === "bike" ? "BICYCLE" : "DRIVE";
+      const reqPayload: Record<string, unknown> = {
+        origin: { location: { latLng: { latitude: fLat, longitude: fLon } } },
+        destination: { location: { latLng: { latitude: tLat, longitude: tLon } } },
+        travelMode,
+        computeAlternativeRoutes: false,
+        languageCode: "en-US",
+        units: "METRIC",
+      };
+      // Keep TRAFFIC_UNAWARE so requests stay in the 10,000/mo Essentials free tier.
+      if (travelMode === "DRIVE") {
+        reqPayload.routingPreference = "TRAFFIC_UNAWARE";
+      }
+
+      const r = await fetch("https://routes.googleapis.com/directions/v2:computeRoutes", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Goog-Api-Key": env.GOOGLE_MAPS_API_KEY!.trim(),
+          "X-Goog-FieldMask":
+            "routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration,routes.legs.steps.navigationInstruction,routes.legs.steps.startLocation",
+        },
+        body: JSON.stringify(reqPayload),
+      });
+
+      const data = (await r.json()) as {
+        error?: { message?: string };
+        routes?: Array<{
+          distanceMeters?: number;
+          duration?: string;
+          polyline?: { encodedPolyline?: string };
+          legs?: Array<{
+            steps?: Array<{
+              distanceMeters?: number;
+              staticDuration?: string;
+              navigationInstruction?: { maneuver?: string; instructions?: string };
+              startLocation?: { latLng?: { latitude?: number; longitude?: number } };
+            }>;
+          }>;
+        }>;
+      };
+
+      if (!r.ok || !data.routes?.length) {
+        return jsonResponse({ error: data.error?.message || `No Google route found (${r.status})` }, 502);
+      }
+
+      const route = data.routes[0];
+      const encodedPolyline = route.polyline?.encodedPolyline || "";
+      const geometry = encodedPolyline ? decodePolyline(encodedPolyline) : [[fLon, fLat], [tLon, tLat]];
+      const rawSteps = route.legs?.flatMap((l) => l.steps ?? []) ?? [];
+      const steps = rawSteps.map((s, i) => {
+        const mapped = mapGoogleManeuver(s.navigationInstruction?.maneuver);
+        const rawText = (s.navigationInstruction?.instructions || "").replace(/\s+/g, " ").trim();
+        return {
+          index: i,
+          instruction: rawText || (i === 0 ? "Start route" : "Continue"),
+          road: "",
+          distance: s.distanceMeters ?? 0,
+          duration: parseGoogleDurationSeconds(s.staticDuration),
+          lat: s.startLocation?.latLng?.latitude ?? fLat,
+          lon: s.startLocation?.latLng?.longitude ?? fLon,
+          maneuverType: mapped.type,
+          modifier: mapped.modifier,
+        };
+      });
+
+      return jsonResponse({
+        distance: route.distanceMeters ?? 0,
+        duration: parseGoogleDurationSeconds(route.duration),
+        encodedPolyline,
+        geometry,
+        steps,
+        sourceLabel: "Google Maps",
+      });
+    }
+
+    // ---------- Google Maps Static API (Essentials PNG) ----------
+    if (request.method === "GET" && reqUrl.pathname === "/gmaps/static") {
+      if (!hasGoogleKey) return jsonResponse({ error: "GOOGLE_MAPS_API_KEY not configured on Worker." }, 503);
+      const lat = Number(reqUrl.searchParams.get("lat"));
+      const lon = Number(reqUrl.searchParams.get("lon"));
+      const zoom = Math.max(2, Math.min(20, Math.round(Number(reqUrl.searchParams.get("zoom")) || 13)));
+      const w = Math.max(100, Math.min(400, Math.round(Number(reqUrl.searchParams.get("w")) || 240)));
+      const h = Math.max(80, Math.min(400, Math.round(Number(reqUrl.searchParams.get("h")) || 248)));
+      if (!isValidLatLon(lat, lon)) {
+        return jsonResponse({ error: "Invalid center coordinates." }, 400);
+      }
+
+      const sUrl = new URL("https://maps.googleapis.com/maps/api/staticmap");
+      sUrl.searchParams.set("center", `${lat.toFixed(6)},${lon.toFixed(6)}`);
+      sUrl.searchParams.set("zoom", String(zoom));
+      sUrl.searchParams.set("size", `${w}x${h}`);
+      sUrl.searchParams.set("scale", "2");
+      sUrl.searchParams.set("format", "png");
+      sUrl.searchParams.set("maptype", "roadmap");
+
+      const pathEnc = reqUrl.searchParams.get("path");
+      if (pathEnc && pathEnc.length < 3500) {
+        sUrl.searchParams.append("path", `color:0x0057ffff|weight:5|enc:${pathEnc}`);
+      }
+
+      const pinA = reqUrl.searchParams.get("a");
+      if (pinA && COORD_RE.test(pinA)) {
+        sUrl.searchParams.append("markers", `color:green|label:A|${pinA}`);
+      }
+      const pinB = reqUrl.searchParams.get("b");
+      if (pinB && COORD_RE.test(pinB)) {
+        sUrl.searchParams.append("markers", `color:red|label:B|${pinB}`);
+      }
+      const pinStep = reqUrl.searchParams.get("step");
+      if (pinStep && COORD_RE.test(pinStep)) {
+        sUrl.searchParams.append("markers", `color:yellow|size:small|${pinStep}`);
+      }
+      const singlePin = reqUrl.searchParams.get("pin");
+      if (singlePin && COORD_RE.test(singlePin)) {
+        sUrl.searchParams.append("markers", `color:red|${singlePin}`);
+      }
+
+      sUrl.searchParams.set("key", env.GOOGLE_MAPS_API_KEY!.trim());
+
+      const imgRes = await fetch(sUrl.toString());
+      if (!imgRes.ok) {
+        return jsonResponse({ error: `Static map failed (${imgRes.status})` }, 502);
+      }
+      return new Response(imgRes.body, {
+        status: 200,
+        headers: {
+          "Content-Type": imgRes.headers.get("Content-Type") || "image/png",
+          "Cache-Control": "public, max-age=3600",
+          ...CORS_HEADERS,
+        },
+      });
+    }
+
+    // ---------- 4-Digit Sync Code Relay ----------
     if (request.method === "POST" && reqUrl.pathname === "/share") {
       let body: { url?: string };
       try {

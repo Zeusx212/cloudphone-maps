@@ -2,6 +2,8 @@ export type TravelMode = "driving" | "foot" | "bike";
 
 export type MapStyle = "street" | "hot";
 
+export type MapProvider = "auto" | "google" | "osm";
+
 export type ViewName = "home" | "search" | "map" | "steps" | "places" | "import";
 
 export interface Place {
@@ -36,6 +38,7 @@ export interface RouteData {
   distance: number; // meters
   duration: number; // seconds
   geometry: Array<[number, number]>; // [lon, lat]
+  encodedPolyline?: string;
   steps: RouteStep[];
   isFallback: boolean;
   sourceLabel: string;
@@ -57,6 +60,7 @@ export interface StoredState {
   to: Place | null;
   mode: TravelMode;
   mapStyle: MapStyle;
+  mapProvider: MapProvider;
   savedPlaces: SavedPlace[];
   recentRoutes: RecentRoute[];
   lastCenter: { lat: number; lon: number; zoom: number };

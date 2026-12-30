@@ -1,8 +1,10 @@
 import "./styles.css";
 import {
+  checkGoogleMapsEnabled,
   fetchRoute,
   formatDistance,
   formatDuration,
+  isGoogleMapsKnownEnabled,
   modeLabel,
   nextMode,
   searchPlaces,
@@ -66,6 +68,18 @@ let historyReady = false;
 // Restore prior focus when closing overlays
 let preOverlayScopeView: ViewName = "home";
 let preOverlayFocusId: string | null = null;
+
+let googleMapsReady = false;
+
+function shouldUseGoogle(): boolean {
+  if (state.mapProvider === "osm") return false;
+  if (state.mapProvider === "google") return googleMapsReady || isGoogleMapsKnownEnabled();
+  return googleMapsReady || isGoogleMapsKnownEnabled();
+}
+
+function getEffectiveProviderLabel(): string {
+  return shouldUseGoogle() ? "Google" : "OSM";
+}
 
 function esc(value: string): string {
   return value
@@ -293,6 +307,29 @@ function buildMenuOptions(): MenuOption[] {
         closeMenu();
         mapRenderer?.zoomBy(-1);
         syncLastCenterFromMap();
+      },
+    });
+    opts.push({
+      id: "m-provider",
+      label: "Map Provider",
+      hint: getEffectiveProviderLabel(),
+      action: () => {
+        if (!googleMapsReady && state.mapProvider !== "google") {
+          closeMenu();
+          showToast("Add GOOGLE_MAPS_API_KEY on Worker");
+          return;
+        }
+        state.mapProvider = shouldUseGoogle() ? "osm" : "google";
+        persist();
+        closeMenu();
+        showToast(`Provider: ${getEffectiveProviderLabel()}`);
+        if (currentView === "map") {
+          if (state.from && state.to) {
+            void startRouteAndOpenMap();
+          } else {
+            renderApp();
+          }
+        }
       },
     });
     opts.push({
@@ -569,7 +606,7 @@ async function resolveEndpointToPlace(ep: ParsedEndpoint, fallbackLabel: string)
   const direct = endpointToDirectPlace(ep, fallbackLabel);
   if (direct && !ep.query) return direct;
   if (ep.query) {
-    const matches = await searchPlaces(ep.query, state.lastCenter);
+    const matches = await searchPlaces(ep.query, state.lastCenter, undefined, shouldUseGoogle());
     if (matches.length > 0) return matches[0];
   }
   return direct;
@@ -817,7 +854,8 @@ async function startRouteAndOpenMap(): Promise<void> {
   renderApp();
 
   try {
-    const route = await fetchRoute(from, to, state.mode, routeAbort.signal);
+    const preferGoogle = shouldUseGoogle();
+    const route = await fetchRoute(from, to, state.mode, routeAbort.signal, preferGoogle);
     activeRoute = route;
     focusPin = null;
     state.recentRoutes = pushRecentRoute(
@@ -864,7 +902,7 @@ async function runSearch(query: string): Promise<void> {
 
   try {
     const bias = state.lastCenter ?? DEFAULT_CENTER;
-    const found = await searchPlaces(q, bias, searchAbort.signal);
+    const found = await searchPlaces(q, bias, searchAbort.signal, shouldUseGoogle());
     searchResults = found;
     if (found.length === 0) {
       searchStatus = { text: "No places found. Try a broader name.", kind: "warn" };
@@ -1066,6 +1104,13 @@ function renderSearchResultsOnly(): void {
 
 function renderMapView(body: HTMLElement): void {
   body.classList.add("is-map");
+  // ToS hygiene: only display Google routes on Google Static Maps (never on OSM/Esri tiles).
+  const useGoogleStatic = shouldUseGoogle() && (!activeRoute || activeRoute.sourceLabel === "Google Maps");
+  const attribText = useGoogleStatic
+    ? "© Google Maps"
+    : state.mapStyle === "street"
+      ? "© Esri · HERE · OSM"
+      : "© OpenStreetMap · HOT";
   body.innerHTML = `
     <div id="map-viewport" class="map-viewport"></div>
     <div class="map-hud">
@@ -1074,7 +1119,7 @@ function renderMapView(body: HTMLElement): void {
     </div>
     ${highlightedStep ? `<div class="map-step-banner ellipsis">${esc(highlightedStep.label)}</div>` : ""}
     <div class="map-keys-chip">*+ #- 5Fit</div>
-    <div class="map-attrib">${state.mapStyle === "street" ? "© Esri · HERE · OSM" : "© OpenStreetMap · HOT"}</div>
+    <div class="map-attrib">${attribText}</div>
   `;
 
   const vp = body.querySelector("#map-viewport") as HTMLElement;
@@ -1083,6 +1128,7 @@ function renderMapView(body: HTMLElement): void {
     lon: state.lastCenter.lon,
     zoom: state.lastCenter.zoom,
     style: state.mapStyle,
+    useGoogleStatic,
     route: activeRoute,
     focusPin,
     highlightedStep,
@@ -1793,5 +1839,8 @@ if (window.location.hash === "#send" || spBoot.get("send") === "1") {
   focus.attach();
   pushSentinelHistory();
   renderApp();
-  void handleInitialQueryImport();
+  void checkGoogleMapsEnabled().then((enabled) => {
+    googleMapsReady = enabled;
+    void handleInitialQueryImport();
+  });
 }

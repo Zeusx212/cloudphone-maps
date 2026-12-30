@@ -16,7 +16,14 @@ npx wrangler deploy
 You will receive a public HTTPS URL like:
 `https://cloudphone-maps-sync.<your-subdomain>.workers.dev`
 
-## Connect to the widget
-Either:
-- Set it in the widget: **Menu → Sync Relay** (saved locally on your device), **or**
-- Set GitHub repo secret/variable `VITE_SYNC_API_URL` and rebuild via GitHub Actions.
+## Optional: Enable Google Maps Routing, Geocoding & Static Maps
+1. In Google Cloud Console, enable:
+   - **Routes API** (uses `TRAFFIC_UNAWARE` → **10,000 free/month Essentials**)
+   - **Maps Static API** (**10,000 free/month Essentials**)
+   - **Geocoding API** (**10,000 free/month Essentials**)
+2. Create an API key restricted to those 3 APIs, then store it as a **Worker secret** (never committed to git or client JS):
+   ```bash
+   cd worker
+   npx wrangler secret put GOOGLE_MAPS_API_KEY
+   ```
+3. Set daily quotas/budget alerts in Google Cloud Console. Once the secret is set, the Maps widget automatically switches to **Google Maps** (and you can toggle **Google / OSM** anytime in **Menu → Map Provider**).

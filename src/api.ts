@@ -1,3 +1,4 @@
+import { getSyncApiBase } from "./config";
 import type { Place, RouteData, RouteStep, TravelMode } from "./types";
 
 interface PhotonFeature {
@@ -114,13 +115,56 @@ function buildPhotonSubtitle(p: NonNullable<PhotonFeature["properties"]>): strin
   return parts.join(", ") || p.postcode || "Location";
 }
 
+let cachedGoogleStatus: { base: string; enabled: boolean; checkedAt: number } | null = null;
+
+export async function checkGoogleMapsEnabled(force = false): Promise<boolean> {
+  const base = getSyncApiBase();
+  if (!base) return false;
+  if (!force && cachedGoogleStatus && cachedGoogleStatus.base === base && Date.now() - cachedGoogleStatus.checkedAt < 60_000) {
+    return cachedGoogleStatus.enabled;
+  }
+  try {
+    const res = await fetch(`${base}/gmaps/status`, { headers: { Accept: "application/json" } });
+    if (!res.ok) return false;
+    const data = (await res.json()) as { enabled?: boolean };
+    const enabled = Boolean(data.enabled);
+    cachedGoogleStatus = { base, enabled, checkedAt: Date.now() };
+    return enabled;
+  } catch {
+    return false;
+  }
+}
+
+export function isGoogleMapsKnownEnabled(): boolean {
+  const base = getSyncApiBase();
+  return Boolean(base && cachedGoogleStatus && cachedGoogleStatus.base === base && cachedGoogleStatus.enabled);
+}
+
 export async function searchPlaces(
   query: string,
   bias?: { lat: number; lon: number },
   signal?: AbortSignal,
+  preferGoogle = false,
 ): Promise<Place[]> {
   const q = query.trim();
   if (!q) return [];
+
+  const relay = getSyncApiBase();
+  if (preferGoogle && relay) {
+    try {
+      const gRes = await fetch(`${relay}/gmaps/geocode?q=${encodeURIComponent(q)}`, {
+        method: "GET",
+        signal,
+        headers: { Accept: "application/json" },
+      });
+      if (gRes.ok) {
+        const gData = (await gRes.json()) as { places?: Place[] };
+        if (Array.isArray(gData.places)) return gData.places;
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") throw err;
+    }
+  }
 
   const params = new URLSearchParams({ q, limit: "6", lang: "en" });
   if (bias && Number.isFinite(bias.lat) && Number.isFinite(bias.lon)) {
@@ -370,7 +414,53 @@ export async function fetchRoute(
   to: Place,
   mode: TravelMode,
   signal?: AbortSignal,
+  preferGoogle = false,
 ): Promise<RouteData> {
+  const relay = getSyncApiBase();
+  if (preferGoogle && relay) {
+    try {
+      const gRes = await fetch(`${relay}/gmaps/route`, {
+        method: "POST",
+        signal,
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          from: { lat: from.lat, lon: from.lon },
+          to: { lat: to.lat, lon: to.lon },
+          mode,
+        }),
+      });
+      if (gRes.ok) {
+        const gData = (await gRes.json()) as {
+          distance: number;
+          duration: number;
+          encodedPolyline?: string;
+          geometry: Array<[number, number]>;
+          steps: RouteStep[];
+          sourceLabel?: string;
+        };
+        if (Array.isArray(gData.geometry) && gData.geometry.length >= 2) {
+          return {
+            from,
+            to,
+            mode,
+            distance: gData.distance,
+            duration: gData.duration,
+            geometry: gData.geometry,
+            encodedPolyline: gData.encodedPolyline,
+            steps: gData.steps,
+            isFallback: false,
+            sourceLabel: gData.sourceLabel || "Google Maps",
+            fetchedAt: Date.now(),
+          };
+        }
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        throw err;
+      }
+    }
+  }
+
   const endpoints = buildRoutingEndpoints(from, to, mode);
 
   for (const endpoint of endpoints) {

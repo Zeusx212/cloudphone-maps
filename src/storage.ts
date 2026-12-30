@@ -1,4 +1,4 @@
-import type { MapStyle, Place, RecentRoute, SavedPlace, StoredState, TravelMode } from "./types";
+import type { MapProvider, MapStyle, Place, RecentRoute, SavedPlace, StoredState, TravelMode } from "./types";
 
 const STORAGE_KEY = "cp_maps_state_v1";
 const MAX_RECENT = 5;
@@ -28,12 +28,17 @@ function isValidMapStyle(value: unknown): value is MapStyle {
   return value === "street" || value === "hot";
 }
 
+function isValidMapProvider(value: unknown): value is MapProvider {
+  return value === "auto" || value === "google" || value === "osm";
+}
+
 export function createDefaultState(): StoredState {
   return {
     from: null,
     to: null,
     mode: "driving",
     mapStyle: "street",
+    mapProvider: "auto",
     savedPlaces: [],
     recentRoutes: [],
     lastCenter: { ...DEFAULT_CENTER },
@@ -95,6 +100,7 @@ export function loadState(): StoredState {
       to: isValidPlace(parsed.to) ? parsed.to : null,
       mode: isValidMode(parsed.mode) ? parsed.mode : "driving",
       mapStyle: isValidMapStyle(parsed.mapStyle) ? parsed.mapStyle : "street",
+      mapProvider: isValidMapProvider(parsed.mapProvider) ? parsed.mapProvider : "auto",
       savedPlaces,
       recentRoutes,
       lastCenter: center,
