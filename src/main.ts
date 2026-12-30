@@ -64,6 +64,8 @@ let activeModal: ModalConfig | null = null;
 let toastTimer: number | null = null;
 let toastText = "";
 let historyReady = false;
+let sentinelPushed = false;
+let isExiting = false;
 
 // Restore prior focus when closing overlays
 let preOverlayScopeView: ViewName = "home";
@@ -113,22 +115,25 @@ function persist(): void {
 }
 
 function pushSentinelHistory(): void {
+  if (isExiting) return;
   if (!historyReady) {
     window.history.replaceState({ cpMaps: "root" }, "");
     historyReady = true;
   }
-  if (currentView !== "home" || menuOpen || activeModal) {
-    if (window.history.state?.cpMaps !== "sub") {
-      window.history.pushState({ cpMaps: "sub" }, "");
-    }
+  if ((currentView !== "home" || menuOpen || activeModal) && !sentinelPushed) {
+    window.history.pushState({ cpMaps: "sub" }, "");
+    sentinelPushed = true;
   }
 }
 
 window.addEventListener("popstate", () => {
+  if (isExiting) return;
+  sentinelPushed = false;
   // Desktop DevTools Back button simulates Cloud Phone RSK.
   handleBack();
-  if (currentView !== "home" || menuOpen || activeModal) {
+  if (!isExiting && (currentView !== "home" || menuOpen || activeModal) && !sentinelPushed) {
     window.history.pushState({ cpMaps: "sub" }, "");
+    sentinelPushed = true;
   }
 });
 
@@ -220,7 +225,44 @@ function navigate(view: ViewName, rememberPrevious = true): void {
   renderApp();
 }
 
+function exitWidget(): void {
+  isExiting = true;
+  activeModal = null;
+  menuOpen = false;
+  // Stop intercepting "back" so Cloud Phone's native RSK handler closes the widget immediately.
+  focus.detach();
+  const hadSentinel = sentinelPushed;
+  sentinelPushed = false;
+
+  if (hadSentinel && window.history.length > 2) {
+    window.history.go(-2);
+  } else {
+    window.history.back();
+  }
+
+  // Fallback for environments where history.back() stays inside the widget.
+  window.setTimeout(() => {
+    try {
+      window.close();
+    } catch {
+      // Ignore if host disallows window.close()
+    }
+  }, 120);
+
+  // If the host didn't close the tab immediately, leave an unblocked state so one more RSK exits natively.
+  window.setTimeout(() => {
+    appRoot.innerHTML = `
+      <header class="app-header"><div class="header-title-wrap"><span class="header-title">Maps</span></div></header>
+      <main class="view-body" style="justify-content:center;align-items:center;text-align:center;">
+        <div class="status-banner" style="width:100%;">Closing Maps...<br/>Press Back (RSK) or End key to exit.</div>
+      </main>
+      <footer class="softkey-bar"><span class="sk-label sk-left"></span><span class="sk-label sk-center"></span><span class="sk-label sk-right">Exit</span></footer>
+    `;
+  }, 260);
+}
+
 function handleBack(): void {
+  if (isExiting) return;
   if (activeModal) {
     closeModal();
     return;
@@ -239,11 +281,7 @@ function handleBack(): void {
           id: "exit",
           label: "Exit",
           danger: true,
-          onSelect: () => {
-            closeModal();
-            // Let Cloud Phone host close when history is empty.
-            window.history.back();
-          },
+          onSelect: () => exitWidget(),
         },
       ],
     });
