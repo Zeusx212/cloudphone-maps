@@ -24,7 +24,7 @@ interface ParsedEndpoint {
 interface ParsedRoute {
   from: ParsedEndpoint | null;
   to: ParsedEndpoint | null;
-  mode: "driving" | "foot" | "bike";
+  mode: "driving" | "two_wheeler" | "foot" | "bike";
   isShortLink: boolean;
   originalUrl: string;
 }
@@ -110,24 +110,90 @@ function parseEndpoint(raw: string | null | undefined): ParsedEndpoint | null {
   return { raw: cleaned, query: cleaned };
 }
 
-function mapMode(raw: string | null | undefined): "driving" | "foot" | "bike" {
+function mapMode(raw: string | null | undefined): "driving" | "two_wheeler" | "foot" | "bike" {
   const v = (raw || "").toLowerCase().trim();
   if (v === "walking" || v === "walk" || v === "foot" || v === "w") return "foot";
   if (v === "bicycling" || v === "bicycle" || v === "bike" || v === "b") return "bike";
+  if (v === "two_wheeler" || v === "two-wheeler" || v === "motorcycle" || v === "9") return "two_wheeler";
   return "driving";
+}
+
+function mapDataTravelMode(href: string): "driving" | "two_wheeler" | "foot" | "bike" | null {
+  const m = href.match(/!3e(\d+)/);
+  if (!m) return null;
+  switch (m[1]) {
+    case "1":
+      return "bike";
+    case "2":
+      return "foot";
+    case "9":
+      return "two_wheeler";
+    case "0":
+      return "driving";
+    default:
+      return null;
+  }
+}
+
+function extractDataCoords(href: string): Array<{ lat: number; lon: number }> {
+  const out: Array<{ lat: number; lon: number }> = [];
+  const re = /!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(href)) !== null) {
+    const lat = Number(m[1]);
+    const lon = Number(m[2]);
+    if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+      out.push({ lat, lon });
+    }
+  }
+  return out;
+}
+
+function applyDataCoords(
+  from: ParsedEndpoint | null,
+  to: ParsedEndpoint | null,
+  coords: Array<{ lat: number; lon: number }>,
+): { from: ParsedEndpoint | null; to: ParsedEndpoint | null } {
+  if (coords.length === 0) return { from, to };
+  let nextFrom = from;
+  let nextTo = to;
+  const missingFrom = Boolean(nextFrom && nextFrom.lat === undefined);
+  const missingTo = Boolean(nextTo && nextTo.lat === undefined);
+
+  if (coords.length === 1) {
+    if (missingTo && !missingFrom && nextTo) {
+      nextTo = { ...nextTo, lat: coords[0].lat, lon: coords[0].lon };
+    } else if (missingFrom && !missingTo && nextFrom) {
+      nextFrom = { ...nextFrom, lat: coords[0].lat, lon: coords[0].lon };
+    } else if (missingTo && nextTo) {
+      nextTo = { ...nextTo, lat: coords[0].lat, lon: coords[0].lon };
+    }
+    return { from: nextFrom, to: nextTo };
+  }
+
+  if (missingFrom && nextFrom) {
+    nextFrom = { ...nextFrom, lat: coords[0].lat, lon: coords[0].lon };
+  }
+  if (missingTo && nextTo) {
+    const last = coords[coords.length - 1];
+    nextTo = { ...nextTo, lat: last.lat, lon: last.lon };
+  }
+  return { from: nextFrom, to: nextTo };
 }
 
 function parseGoogleMapsUrl(rawUrl: string): ParsedRoute | null {
   const u = new URL(rawUrl);
   const sp = u.searchParams;
-  const mode = mapMode(sp.get("travelmode") || sp.get("dirflg") || sp.get("mode"));
+  const mode = mapDataTravelMode(u.href) ?? mapMode(sp.get("travelmode") || sp.get("dirflg") || sp.get("mode"));
+  const dataCoords = extractDataCoords(u.href);
 
   const originParam = sp.get("origin") || sp.get("saddr");
   const destParam = sp.get("destination") || sp.get("daddr");
   if (originParam || destParam) {
+    const patched = applyDataCoords(parseEndpoint(originParam), parseEndpoint(destParam), dataCoords);
     return {
-      from: parseEndpoint(originParam),
-      to: parseEndpoint(destParam),
+      from: patched.from,
+      to: patched.to,
       mode,
       isShortLink: false,
       originalUrl: rawUrl,
@@ -142,18 +208,20 @@ function parseGoogleMapsUrl(rawUrl: string): ParsedRoute | null {
       segs.push(safeDecode(seg));
     }
     if (segs.length >= 2) {
+      const patched = applyDataCoords(parseEndpoint(segs[0]), parseEndpoint(segs[segs.length - 1]), dataCoords);
       return {
-        from: parseEndpoint(segs[0]),
-        to: parseEndpoint(segs[segs.length - 1]),
+        from: patched.from,
+        to: patched.to,
         mode,
         isShortLink: false,
         originalUrl: rawUrl,
       };
     }
     if (segs.length === 1) {
+      const patched = applyDataCoords(null, parseEndpoint(segs[0]), dataCoords);
       return {
         from: null,
-        to: parseEndpoint(segs[0]),
+        to: patched.to,
         mode,
         isShortLink: false,
         originalUrl: rawUrl,
@@ -343,7 +411,7 @@ export default {
       let body: {
         from?: { lat?: number; lon?: number };
         to?: { lat?: number; lon?: number };
-        mode?: "driving" | "foot" | "bike";
+        mode?: "driving" | "two_wheeler" | "foot" | "bike";
       };
       try {
         body = (await request.json()) as typeof body;
@@ -358,7 +426,14 @@ export default {
         return jsonResponse({ error: "Invalid origin or destination coordinates." }, 400);
       }
 
-      const travelMode = body.mode === "foot" ? "WALK" : body.mode === "bike" ? "BICYCLE" : "DRIVE";
+      const travelMode =
+        body.mode === "foot"
+          ? "WALK"
+          : body.mode === "bike"
+            ? "BICYCLE"
+            : body.mode === "two_wheeler"
+              ? "TWO_WHEELER"
+              : "DRIVE";
       const reqPayload: Record<string, unknown> = {
         origin: { location: { latLng: { latitude: fLat, longitude: fLon } } },
         destination: { location: { latLng: { latitude: tLat, longitude: tLon } } },
@@ -368,22 +443,24 @@ export default {
         units: "METRIC",
       };
       // Keep TRAFFIC_UNAWARE so requests stay in the 10,000/mo Essentials free tier.
-      if (travelMode === "DRIVE") {
+      if (travelMode === "DRIVE" || travelMode === "TWO_WHEELER") {
         reqPayload.routingPreference = "TRAFFIC_UNAWARE";
       }
 
-      const r = await fetch("https://routes.googleapis.com/directions/v2:computeRoutes", {
+      const fieldMask =
+        "routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration,routes.legs.steps.navigationInstruction,routes.legs.steps.startLocation";
+
+      let r = await fetch("https://routes.googleapis.com/directions/v2:computeRoutes", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "X-Goog-Api-Key": env.GOOGLE_MAPS_API_KEY!.trim(),
-          "X-Goog-FieldMask":
-            "routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration,routes.legs.steps.navigationInstruction,routes.legs.steps.startLocation",
+          "X-Goog-FieldMask": fieldMask,
         },
         body: JSON.stringify(reqPayload),
       });
 
-      const data = (await r.json()) as {
+      let data = (await r.json()) as {
         error?: { message?: string };
         routes?: Array<{
           distanceMeters?: number;
@@ -399,6 +476,21 @@ export default {
           }>;
         }>;
       };
+
+      // If TWO_WHEELER isn't supported in a region, fall back cleanly to DRIVE.
+      if ((!r.ok || !data.routes?.length) && travelMode === "TWO_WHEELER") {
+        reqPayload.travelMode = "DRIVE";
+        r = await fetch("https://routes.googleapis.com/directions/v2:computeRoutes", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Goog-Api-Key": env.GOOGLE_MAPS_API_KEY!.trim(),
+            "X-Goog-FieldMask": fieldMask,
+          },
+          body: JSON.stringify(reqPayload),
+        });
+        data = (await r.json()) as typeof data;
+      }
 
       if (!r.ok || !data.routes?.length) {
         return jsonResponse({ error: data.error?.message || `No Google route found (${r.status})` }, 502);

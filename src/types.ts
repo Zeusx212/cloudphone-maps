@@ -1,4 +1,4 @@
-export type TravelMode = "driving" | "foot" | "bike";
+export type TravelMode = "driving" | "two_wheeler" | "foot" | "bike";
 
 export type MapStyle = "street" | "hot";
 

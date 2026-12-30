@@ -448,6 +448,10 @@ input {
   z-index: 3;
 }
 
+.map-viewport.is-google .map-scale {
+  bottom: 24px;
+}
+
 .map-scale-label {
   font-size: 10px;
   font-weight: 700;

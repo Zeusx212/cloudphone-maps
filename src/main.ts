@@ -603,13 +603,14 @@ function openImportView(): void {
 }
 
 async function resolveEndpointToPlace(ep: ParsedEndpoint, fallbackLabel: string): Promise<Place | null> {
+  // Always trust exact coordinates (e.g., from Google Maps !3d!4d data=) instead of re-geocoding text.
   const direct = endpointToDirectPlace(ep, fallbackLabel);
-  if (direct && !ep.query) return direct;
+  if (direct) return direct;
   if (ep.query) {
     const matches = await searchPlaces(ep.query, state.lastCenter, undefined, shouldUseGoogle());
     if (matches.length > 0) return matches[0];
   }
-  return direct;
+  return null;
 }
 
 async function applyParsedRoute(parsed: ParsedGmapsRoute): Promise<void> {
@@ -854,6 +855,9 @@ async function startRouteAndOpenMap(): Promise<void> {
   renderApp();
 
   try {
+    if (state.mapProvider !== "osm" && !googleMapsReady) {
+      googleMapsReady = await checkGoogleMapsEnabled();
+    }
     const preferGoogle = shouldUseGoogle();
     const route = await fetchRoute(from, to, state.mode, routeAbort.signal, preferGoogle);
     activeRoute = route;
@@ -1106,20 +1110,16 @@ function renderMapView(body: HTMLElement): void {
   body.classList.add("is-map");
   // ToS hygiene: only display Google routes on Google Static Maps (never on OSM/Esri tiles).
   const useGoogleStatic = shouldUseGoogle() && (!activeRoute || activeRoute.sourceLabel === "Google Maps");
-  const attribText = useGoogleStatic
-    ? "© Google Maps"
-    : state.mapStyle === "street"
-      ? "© Esri · HERE · OSM"
-      : "© OpenStreetMap · HOT";
+  const attribText = state.mapStyle === "street" ? "© Esri · HERE · OSM" : "© OpenStreetMap · HOT";
   body.innerHTML = `
-    <div id="map-viewport" class="map-viewport"></div>
+    <div id="map-viewport" class="map-viewport ${useGoogleStatic ? "is-google" : ""}"></div>
     <div class="map-hud">
       <div id="hud-left" class="hud-pill"></div>
       <div id="hud-right" class="hud-pill">Z${state.lastCenter.zoom}</div>
     </div>
     ${highlightedStep ? `<div class="map-step-banner ellipsis">${esc(highlightedStep.label)}</div>` : ""}
     <div class="map-keys-chip">*+ #- 5Fit</div>
-    <div class="map-attrib">${attribText}</div>
+    ${useGoogleStatic ? "" : `<div class="map-attrib">${attribText}</div>`}
   `;
 
   const vp = body.querySelector("#map-viewport") as HTMLElement;
@@ -1807,7 +1807,14 @@ async function handleInitialQueryImport(): Promise<void> {
   const parsed: ParsedGmapsRoute = {
     from: parseEndpoint(fromRaw),
     to: parseEndpoint(toRaw),
-    mode: modeRaw === "foot" || modeRaw === "walking" ? "foot" : modeRaw === "bike" || modeRaw === "bicycling" ? "bike" : "driving",
+    mode:
+      modeRaw === "two_wheeler"
+        ? "two_wheeler"
+        : modeRaw === "foot" || modeRaw === "walking"
+          ? "foot"
+          : modeRaw === "bike" || modeRaw === "bicycling"
+            ? "bike"
+            : "driving",
     isShortLink: false,
     originalUrl: "",
   };

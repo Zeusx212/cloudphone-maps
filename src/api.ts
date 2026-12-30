@@ -42,12 +42,14 @@ interface OsrmResponse {
 
 const MODE_LABELS: Record<TravelMode, string> = {
   driving: "Drive",
+  two_wheeler: "2-Wh",
   foot: "Walk",
   bike: "Bike",
 };
 
 const AVERAGE_SPEED_MPS: Record<TravelMode, number> = {
   driving: 9.7, // ~35 km/h urban avg
+  two_wheeler: 6.5, // ~23 km/h urban avg
   foot: 1.35, // ~4.9 km/h
   bike: 4.1, // ~14.8 km/h
 };
@@ -57,7 +59,7 @@ export function modeLabel(mode: TravelMode): string {
 }
 
 export function nextMode(mode: TravelMode, dir: 1 | -1 = 1): TravelMode {
-  const order: TravelMode[] = ["driving", "foot", "bike"];
+  const order: TravelMode[] = ["driving", "two_wheeler", "foot", "bike"];
   const idx = order.indexOf(mode);
   return order[(idx + dir + order.length) % order.length];
 }
@@ -272,10 +274,10 @@ function buildStepInstruction(step: OsrmStep, index: number, isLast: boolean): s
 function buildRoutingEndpoints(from: Place, to: Place, mode: TravelMode): Array<{ label: string; url: string }> {
   const coords = `${from.lon.toFixed(6)},${from.lat.toFixed(6)};${to.lon.toFixed(6)},${to.lat.toFixed(6)}`;
   const qs = "overview=full&geometries=geojson&steps=true";
-  if (mode === "driving") {
+  if (mode === "driving" || mode === "two_wheeler") {
     return [
       {
-        label: "OSM Car",
+        label: mode === "two_wheeler" ? "OSM Car*" : "OSM Car",
         url: `https://routing.openstreetmap.de/routed-car/route/v1/driving/${coords}?${qs}`,
       },
       {

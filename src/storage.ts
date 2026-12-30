@@ -21,7 +21,7 @@ function isValidPlace(value: unknown): value is Place {
 }
 
 function isValidMode(value: unknown): value is TravelMode {
-  return value === "driving" || value === "foot" || value === "bike";
+  return value === "driving" || value === "two_wheeler" || value === "foot" || value === "bike";
 }
 
 function isValidMapStyle(value: unknown): value is MapStyle {

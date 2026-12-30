@@ -66,7 +66,75 @@ function mapTravelMode(raw: string | null | undefined): TravelMode {
   const v = (raw || "").toLowerCase().trim();
   if (v === "walking" || v === "walk" || v === "foot" || v === "w") return "foot";
   if (v === "bicycling" || v === "bicycle" || v === "bike" || v === "b") return "bike";
+  if (v === "two_wheeler" || v === "two-wheeler" || v === "two_wheel" || v === "motorcycle" || v === "9") {
+    return "two_wheeler";
+  }
   return "driving";
+}
+
+function mapDataTravelMode(href: string): TravelMode | null {
+  const m = href.match(/!3e(\d+)/);
+  if (!m) return null;
+  switch (m[1]) {
+    case "1":
+      return "bike";
+    case "2":
+      return "foot";
+    case "9":
+      return "two_wheeler";
+    case "0":
+      return "driving";
+    default:
+      return null;
+  }
+}
+
+function extractDataCoords(href: string): Array<{ lat: number; lon: number }> {
+  const out: Array<{ lat: number; lon: number }> = [];
+  const re = /!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(href)) !== null) {
+    const lat = Number(m[1]);
+    const lon = Number(m[2]);
+    if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+      out.push({ lat, lon });
+    }
+  }
+  return out;
+}
+
+function applyDataCoords(
+  from: ParsedEndpoint | null,
+  to: ParsedEndpoint | null,
+  coords: Array<{ lat: number; lon: number }>,
+): { from: ParsedEndpoint | null; to: ParsedEndpoint | null } {
+  if (coords.length === 0) return { from, to };
+  let nextFrom = from;
+  let nextTo = to;
+
+  const missingFrom = Boolean(nextFrom && nextFrom.lat === undefined);
+  const missingTo = Boolean(nextTo && nextTo.lat === undefined);
+
+  if (coords.length === 1) {
+    if (missingTo && !missingFrom && nextTo) {
+      nextTo = { ...nextTo, lat: coords[0].lat, lon: coords[0].lon };
+    } else if (missingFrom && !missingTo && nextFrom) {
+      nextFrom = { ...nextFrom, lat: coords[0].lat, lon: coords[0].lon };
+    } else if (missingTo && nextTo) {
+      nextTo = { ...nextTo, lat: coords[0].lat, lon: coords[0].lon };
+    }
+    return { from: nextFrom, to: nextTo };
+  }
+
+  // Multiple waypoint coords: pair first with from (if missing) and last with to (if missing).
+  if (missingFrom && nextFrom) {
+    nextFrom = { ...nextFrom, lat: coords[0].lat, lon: coords[0].lon };
+  }
+  if (missingTo && nextTo) {
+    const last = coords[coords.length - 1];
+    nextTo = { ...nextTo, lat: last.lat, lon: last.lon };
+  }
+  return { from: nextFrom, to: nextTo };
 }
 
 function safeDecodeSegment(seg: string): string {
@@ -115,15 +183,17 @@ export function parseGoogleMapsInput(input: string): ParsedGmapsRoute | null {
   }
 
   const sp = url.searchParams;
-  const mode = mapTravelMode(sp.get("travelmode") || sp.get("dirflg") || sp.get("mode"));
+  const mode = mapDataTravelMode(url.href) ?? mapTravelMode(sp.get("travelmode") || sp.get("dirflg") || sp.get("mode"));
+  const dataCoords = extractDataCoords(url.href);
 
   // Format 1: /maps/dir/?api=1&origin=...&destination=...
   const originParam = sp.get("origin") || sp.get("saddr");
   const destParam = sp.get("destination") || sp.get("daddr");
   if (originParam || destParam) {
+    const patched = applyDataCoords(parseEndpoint(originParam), parseEndpoint(destParam), dataCoords);
     return {
-      from: parseEndpoint(originParam),
-      to: parseEndpoint(destParam),
+      from: patched.from,
+      to: patched.to,
       mode,
       isShortLink: false,
       originalUrl: url.toString(),
@@ -140,18 +210,24 @@ export function parseGoogleMapsInput(input: string): ParsedGmapsRoute | null {
       placeSegments.push(safeDecodeSegment(seg));
     }
     if (placeSegments.length >= 2) {
+      const patched = applyDataCoords(
+        parseEndpoint(placeSegments[0]),
+        parseEndpoint(placeSegments[placeSegments.length - 1]),
+        dataCoords,
+      );
       return {
-        from: parseEndpoint(placeSegments[0]),
-        to: parseEndpoint(placeSegments[placeSegments.length - 1]),
+        from: patched.from,
+        to: patched.to,
         mode,
         isShortLink: false,
         originalUrl: url.toString(),
       };
     }
     if (placeSegments.length === 1) {
+      const patched = applyDataCoords(null, parseEndpoint(placeSegments[0]), dataCoords);
       return {
         from: null,
-        to: parseEndpoint(placeSegments[0]),
+        to: patched.to,
         mode,
         isShortLink: false,
         originalUrl: url.toString(),
