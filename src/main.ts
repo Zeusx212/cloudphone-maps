@@ -1,0 +1,1324 @@
+import "./styles.css";
+import {
+  fetchRoute,
+  formatDistance,
+  formatDuration,
+  modeLabel,
+  nextMode,
+  searchPlaces,
+} from "./api";
+import { FocusManager } from "./focusManager";
+import { maneuverIconSvg, uiIcon } from "./icons";
+import { computeFitView, MapRenderer } from "./mapEngine";
+import {
+  clearAllStorage,
+  createDefaultState,
+  DEFAULT_CENTER,
+  loadState,
+  pushRecentRoute,
+  saveState,
+  upsertSavedPlace,
+} from "./storage";
+import type { MenuOption, ModalConfig, Place, RouteData, StoredState, ViewName } from "./types";
+
+const MAP_PAN_PX = 64;
+const appRoot = document.getElementById("app") as HTMLElement;
+
+let state: StoredState = loadState();
+let currentView: ViewName = "home";
+let previousView: ViewName = "home";
+let searchTarget: "from" | "to" | "save" = "to";
+let searchQuery = "";
+let searchResults: Place[] = [];
+let searchStatus: { text: string; kind: "info" | "warn" | "error" } | null = null;
+let searchAbort: AbortController | null = null;
+let routeAbort: AbortController | null = null;
+let isRouting = false;
+
+let activeRoute: RouteData | null = null;
+let focusPin: Place | null = null;
+let highlightedStep: { lat: number; lon: number; label: string } | null = null;
+let mapRenderer: MapRenderer | null = null;
+
+let menuOpen = false;
+let menuOptions: MenuOption[] = [];
+let activeModal: ModalConfig | null = null;
+let toastTimer: number | null = null;
+let toastText = "";
+let historyReady = false;
+
+// Restore prior focus when closing overlays
+let preOverlayScopeView: ViewName = "home";
+let preOverlayFocusId: string | null = null;
+
+function esc(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function showToast(message: string, ms = 2200): void {
+  toastText = message;
+  const existing = appRoot.querySelector(".toast");
+  if (existing) {
+    existing.textContent = message;
+  } else {
+    const el = document.createElement("div");
+    el.className = "toast";
+    el.textContent = message;
+    appRoot.appendChild(el);
+  }
+  if (toastTimer !== null) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    toastText = "";
+    appRoot.querySelector(".toast")?.remove();
+    toastTimer = null;
+  }, ms);
+}
+
+function persist(): void {
+  saveState(state);
+}
+
+function pushSentinelHistory(): void {
+  if (!historyReady) {
+    window.history.replaceState({ cpMaps: "root" }, "");
+    historyReady = true;
+  }
+  if (currentView !== "home" || menuOpen || activeModal) {
+    if (window.history.state?.cpMaps !== "sub") {
+      window.history.pushState({ cpMaps: "sub" }, "");
+    }
+  }
+}
+
+window.addEventListener("popstate", () => {
+  // Desktop DevTools Back button simulates Cloud Phone RSK.
+  handleBack();
+  if (currentView !== "home" || menuOpen || activeModal) {
+    window.history.pushState({ cpMaps: "sub" }, "");
+  }
+});
+
+const focus = new FocusManager({
+  onMenuToggle: () => {
+    if (activeModal) {
+      closeModal();
+      return;
+    }
+    if (menuOpen) {
+      closeMenu();
+    } else {
+      openMenu();
+    }
+  },
+  onBack: () => handleBack(),
+});
+
+function getHeaderTitle(): string {
+  if (activeModal) return activeModal.title;
+  if (menuOpen) return "Options";
+  switch (currentView) {
+    case "home":
+      return "Maps";
+    case "search":
+      return searchTarget === "from" ? "Start" : searchTarget === "save" ? "Save Place" : "Destination";
+    case "map":
+      if (activeRoute) return activeRoute.to.name;
+      if (focusPin) return focusPin.name;
+      return "Map";
+    case "steps":
+      return "Steps";
+    case "places":
+      return "Saved";
+  }
+}
+
+function getSoftKeys(): { left: string; center: string; right: string } {
+  if (activeModal) return { left: "Close", center: "Select", right: "Back" };
+  if (menuOpen) return { left: "Close", center: "Select", right: "Back" };
+  switch (currentView) {
+    case "home":
+      return { left: "Menu", center: "Open", right: "Exit" };
+    case "search":
+      return { left: "Menu", center: "Select", right: "Back" };
+    case "map":
+      return { left: "Menu", center: activeRoute ? "Steps" : "Find", right: "Back" };
+    case "steps":
+      return { left: "Menu", center: "Show", right: "Back" };
+    case "places":
+      return { left: "Menu", center: "Select", right: "Back" };
+  }
+}
+
+function updateHeaderAndSoftKeys(): void {
+  const titleEl = appRoot.querySelector(".header-title") as HTMLElement | null;
+  const wrapEl = appRoot.querySelector(".header-title-wrap") as HTMLElement | null;
+  if (titleEl && wrapEl) {
+    titleEl.textContent = getHeaderTitle();
+    titleEl.classList.remove("is-marquee");
+    // Activate hardware-accelerated transform marquee only if text overflows header width.
+    requestAnimationFrame(() => {
+      if (titleEl.scrollWidth > wrapEl.clientWidth + 2) {
+        titleEl.classList.add("is-marquee");
+      }
+    });
+  }
+
+  const keys = getSoftKeys();
+  const lEl = appRoot.querySelector(".sk-left");
+  const cEl = appRoot.querySelector(".sk-center");
+  const rEl = appRoot.querySelector(".sk-right");
+  if (lEl) lEl.textContent = keys.left;
+  if (cEl) cEl.textContent = keys.center;
+  if (rEl) rEl.textContent = keys.right;
+}
+
+function navigate(view: ViewName, rememberPrevious = true): void {
+  if (rememberPrevious && currentView !== view) {
+    previousView = currentView;
+  }
+  currentView = view;
+  menuOpen = false;
+  pushSentinelHistory();
+  renderApp();
+}
+
+function handleBack(): void {
+  if (activeModal) {
+    closeModal();
+    return;
+  }
+  if (menuOpen) {
+    closeMenu();
+    return;
+  }
+  if (currentView === "home") {
+    openModal({
+      title: "Exit Maps?",
+      message: "Close this widget and return to Cloud Phone?",
+      actions: [
+        { id: "cancel", label: "Stay", primary: true, onSelect: () => closeModal() },
+        {
+          id: "exit",
+          label: "Exit",
+          danger: true,
+          onSelect: () => {
+            closeModal();
+            // Let Cloud Phone host close when history is empty.
+            window.history.back();
+          },
+        },
+      ],
+    });
+    return;
+  }
+  if (currentView === "steps") {
+    currentView = "map";
+    renderApp();
+    return;
+  }
+  if (currentView === "map" && previousView === "steps" && activeRoute) {
+    currentView = "steps";
+    renderApp();
+    return;
+  }
+  currentView = "home";
+  renderApp();
+}
+
+function buildMenuOptions(): MenuOption[] {
+  const opts: MenuOption[] = [];
+
+  if (currentView === "map") {
+    if (activeRoute) {
+      opts.push({
+        id: "m-steps",
+        label: "Turn Steps",
+        hint: `${activeRoute.steps.length}`,
+        action: () => {
+          closeMenu();
+          navigate("steps");
+        },
+      });
+      opts.push({
+        id: "m-fit",
+        label: "Fit Route",
+        hint: "Key 5",
+        action: () => {
+          closeMenu();
+          highlightedStep = null;
+          mapRenderer?.fitActive();
+          syncLastCenterFromMap();
+        },
+      });
+    }
+    opts.push({
+      id: "m-zin",
+      label: "Zoom In",
+      hint: "Key *",
+      action: () => {
+        closeMenu();
+        mapRenderer?.zoomBy(1);
+        syncLastCenterFromMap();
+      },
+    });
+    opts.push({
+      id: "m-zout",
+      label: "Zoom Out",
+      hint: "Key #",
+      action: () => {
+        closeMenu();
+        mapRenderer?.zoomBy(-1);
+        syncLastCenterFromMap();
+      },
+    });
+    opts.push({
+      id: "m-style",
+      label: "Map Style",
+      hint: state.mapStyle === "street" ? "Street" : "HOT",
+      action: () => {
+        state.mapStyle = state.mapStyle === "street" ? "hot" : "street";
+        persist();
+        closeMenu();
+        mapRenderer?.update({ style: state.mapStyle });
+        showToast(`Style: ${state.mapStyle === "street" ? "Street" : "HOT OSM"}`);
+      },
+    });
+  }
+
+  if (state.from && state.to) {
+    opts.push({
+      id: "m-swap",
+      label: "Swap A ↔ B",
+      action: () => {
+        const tmp = state.from;
+        state.from = state.to;
+        state.to = tmp;
+        persist();
+        closeMenu();
+        if (currentView === "map" || currentView === "steps") {
+          void startRouteAndOpenMap();
+        } else {
+          renderApp();
+        }
+      },
+    });
+  }
+
+  if (state.to) {
+    opts.push({
+      id: "m-save-to",
+      label: "Save Dest",
+      action: () => {
+        closeMenu();
+        if (state.to) promptSavePlace(state.to);
+      },
+    });
+  }
+
+  if (state.from) {
+    opts.push({
+      id: "m-save-from",
+      label: "Save Start",
+      action: () => {
+        closeMenu();
+        if (state.from) promptSavePlace(state.from);
+      },
+    });
+  }
+
+  if (currentView !== "home") {
+    opts.push({
+      id: "m-home",
+      label: "Route Planner",
+      action: () => {
+        closeMenu();
+        navigate("home", false);
+      },
+    });
+  }
+
+  if (currentView !== "places") {
+    opts.push({
+      id: "m-places",
+      label: "Saved Places",
+      hint: `${state.savedPlaces.length}`,
+      action: () => {
+        closeMenu();
+        navigate("places");
+      },
+    });
+  }
+
+  opts.push({
+    id: "m-help",
+    label: "Key Controls",
+    action: () => {
+      closeMenu();
+      showHelpModal();
+    },
+  });
+
+  opts.push({
+    id: "m-clear",
+    label: "Clear Data",
+    danger: true,
+    action: () => {
+      closeMenu();
+      confirmClearData();
+    },
+  });
+
+  return opts;
+}
+
+function openMenu(): void {
+  if (menuOpen) return;
+  preOverlayScopeView = currentView;
+  preOverlayFocusId = focus.getActiveId();
+  menuOptions = buildMenuOptions();
+  menuOpen = true;
+  pushSentinelHistory();
+  renderOverlays();
+  updateHeaderAndSoftKeys();
+}
+
+function closeMenu(): void {
+  if (!menuOpen) return;
+  menuOpen = false;
+  menuOptions = [];
+  renderOverlays();
+  updateHeaderAndSoftKeys();
+  restoreFocusAfterOverlay();
+}
+
+function openModal(config: ModalConfig): void {
+  if (!menuOpen && !activeModal) {
+    preOverlayScopeView = currentView;
+    preOverlayFocusId = focus.getActiveId();
+  }
+  activeModal = config;
+  pushSentinelHistory();
+  renderOverlays();
+  updateHeaderAndSoftKeys();
+}
+
+function closeModal(): void {
+  if (!activeModal) return;
+  activeModal = null;
+  renderOverlays();
+  updateHeaderAndSoftKeys();
+  if (menuOpen) {
+    bindMenuFocus();
+  } else {
+    restoreFocusAfterOverlay();
+  }
+}
+
+function restoreFocusAfterOverlay(): void {
+  const targetId = preOverlayScopeView === currentView ? preOverlayFocusId : null;
+  bindCurrentViewFocus(targetId);
+}
+
+function syncLastCenterFromMap(): void {
+  if (!mapRenderer) return;
+  const s = mapRenderer.getState();
+  state.lastCenter = { lat: s.lat, lon: s.lon, zoom: s.zoom };
+  persist();
+}
+
+function promptSavePlace(place: Place): void {
+  openModal({
+    title: "Save Place",
+    message: `Label for ${place.name}:`,
+    inputPlaceholder: "Home, Work, Station",
+    inputValue: place.name.slice(0, 14),
+    actions: [
+      {
+        id: "save-custom",
+        label: "Save Label",
+        primary: true,
+        onSelect: (val) => {
+          const label = (val || place.name).trim();
+          state.savedPlaces = upsertSavedPlace(state.savedPlaces, place, label);
+          persist();
+          closeModal();
+          showToast(`Saved: ${label}`);
+          if (currentView === "places") renderApp();
+        },
+      },
+      {
+        id: "save-home",
+        label: "Save as Home",
+        onSelect: () => {
+          state.savedPlaces = upsertSavedPlace(state.savedPlaces, place, "Home");
+          persist();
+          closeModal();
+          showToast("Saved as Home");
+          if (currentView === "places") renderApp();
+        },
+      },
+      {
+        id: "save-work",
+        label: "Save as Work",
+        onSelect: () => {
+          state.savedPlaces = upsertSavedPlace(state.savedPlaces, place, "Work");
+          persist();
+          closeModal();
+          showToast("Saved as Work");
+          if (currentView === "places") renderApp();
+        },
+      },
+      { id: "cancel", label: "Cancel", onSelect: () => closeModal() },
+    ],
+  });
+}
+
+function showHelpModal(): void {
+  openModal({
+    title: "Key Controls",
+    message:
+      "Arrows / 2-4-6-8: Pan or Move\nEnter: Select / Steps\n* or 1: Zoom In\n# or 3: Zoom Out\n5 or 0: Fit Route\nLSK (Esc): Options Menu\nRSK (Back): Previous / Exit",
+    actions: [{ id: "ok", label: "Got It", primary: true, onSelect: () => closeModal() }],
+  });
+}
+
+function confirmClearData(): void {
+  openModal({
+    title: "Clear Data?",
+    message: "Deletes saved places, recent routes, and current pins from Cloud Phone storage.",
+    actions: [
+      { id: "cancel", label: "Cancel", primary: true, onSelect: () => closeModal() },
+      {
+        id: "confirm-clear",
+        label: "Clear All",
+        danger: true,
+        onSelect: () => {
+          clearAllStorage();
+          state = createDefaultState();
+          activeRoute = null;
+          focusPin = null;
+          highlightedStep = null;
+          closeModal();
+          currentView = "home";
+          renderApp();
+          showToast("Data cleared");
+        },
+      },
+    ],
+  });
+}
+
+async function startRouteAndOpenMap(): Promise<void> {
+  if (!state.from && !state.to) {
+    activeRoute = null;
+    focusPin = null;
+    highlightedStep = null;
+    navigate("map");
+    return;
+  }
+
+  if (state.from && !state.to) {
+    activeRoute = null;
+    focusPin = state.from;
+    highlightedStep = null;
+    state.lastCenter = { lat: state.from.lat, lon: state.from.lon, zoom: 15 };
+    persist();
+    navigate("map");
+    return;
+  }
+
+  if (!state.from && state.to) {
+    activeRoute = null;
+    focusPin = state.to;
+    highlightedStep = null;
+    state.lastCenter = { lat: state.to.lat, lon: state.to.lon, zoom: 15 };
+    persist();
+    navigate("map");
+    return;
+  }
+
+  const from = state.from!;
+  const to = state.to!;
+  routeAbort?.abort();
+  routeAbort = new AbortController();
+  isRouting = true;
+  highlightedStep = null;
+  renderApp();
+
+  try {
+    const route = await fetchRoute(from, to, state.mode, routeAbort.signal);
+    activeRoute = route;
+    focusPin = null;
+    state.recentRoutes = pushRecentRoute(
+      state.recentRoutes,
+      from,
+      to,
+      state.mode,
+      route.distance,
+      route.duration,
+    );
+    const bodyW = Math.max(120, appRoot.clientWidth || 240);
+    const bodyH = Math.max(100, (appRoot.clientHeight || 320) - 72);
+    const fitted = computeFitView(route.geometry, bodyW, bodyH, 28);
+    state.lastCenter = fitted;
+    persist();
+    isRouting = false;
+    navigate("map");
+    if (route.isFallback) {
+      showToast("Offline route: direct line");
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") return;
+    isRouting = false;
+    renderApp();
+    showToast("Routing failed");
+  }
+}
+
+async function runSearch(query: string): Promise<void> {
+  const q = query.trim();
+  searchQuery = q;
+  if (!q) {
+    searchResults = [];
+    searchStatus = { text: "Type a city, road, or landmark and press Enter.", kind: "info" };
+    renderSearchResultsOnly();
+    return;
+  }
+
+  searchAbort?.abort();
+  searchAbort = new AbortController();
+  searchResults = [];
+  searchStatus = { text: `Searching "${q}"...`, kind: "info" };
+  renderSearchResultsOnly();
+
+  try {
+    const bias = state.lastCenter ?? DEFAULT_CENTER;
+    const found = await searchPlaces(q, bias, searchAbort.signal);
+    searchResults = found;
+    if (found.length === 0) {
+      searchStatus = { text: "No places found. Try a broader name.", kind: "warn" };
+    } else {
+      searchStatus = null;
+    }
+    renderSearchResultsOnly();
+    if (found.length > 0 && currentView === "search" && !menuOpen && !activeModal) {
+      focus.refresh("sr-0");
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") return;
+    searchStatus = { text: "Search unavailable. Check network and retry.", kind: "error" };
+    renderSearchResultsOnly();
+  }
+}
+
+function selectPlaceForTarget(place: Place): void {
+  if (searchTarget === "from") {
+    state.from = place;
+    persist();
+    navigate("home", false);
+    showToast(`From: ${place.name}`);
+    return;
+  }
+  if (searchTarget === "to") {
+    state.to = place;
+    persist();
+    navigate("home", false);
+    showToast(`To: ${place.name}`);
+    return;
+  }
+  promptSavePlace(place);
+}
+
+function openSearch(target: "from" | "to" | "save"): void {
+  searchTarget = target;
+  searchQuery = "";
+  searchResults = [];
+  searchStatus = {
+    text: "Enter place name, then press OK/Enter.",
+    kind: "info",
+  };
+  navigate("search");
+}
+
+function renderHomeView(body: HTMLElement): void {
+  const fromName = state.from ? state.from.name : "Set start...";
+  const fromSub = state.from ? state.from.subtitle : "No GPS — choose manually";
+  const toName = state.to ? state.to.name : "Set destination...";
+  const toSub = state.to ? state.to.subtitle : "Search road, city, or place";
+
+  const goLabel = isRouting
+    ? "Finding route..."
+    : state.from && state.to
+      ? "Show Route"
+      : state.from || state.to
+        ? "Open Pin on Map"
+        : "Browse Map";
+
+  const recentHtml =
+    state.recentRoutes.length > 0
+      ? `
+      <div class="section-label">Recent</div>
+      ${state.recentRoutes
+        .map(
+          (r, i) => `
+          <button type="button" class="item-btn compact-btn" data-focusable data-focus-id="recent-${i}" data-action="recent" data-index="${i}">
+            <span class="item-content">
+              <span class="item-main ellipsis">${esc(r.from.name)} → ${esc(r.to.name)}</span>
+              <span class="item-sub ellipsis">${esc(modeLabel(r.mode))} · ${esc(formatDistance(r.distance))} · ${esc(formatDuration(r.duration))}</span>
+            </span>
+          </button>
+        `,
+        )
+        .join("")}
+      `
+      : "";
+
+  body.innerHTML = `
+    <button type="button" class="item-btn" data-focusable data-focus-id="home-from" data-action="pick-from">
+      <span class="item-icon">${uiIcon("from")}</span>
+      <span class="item-content">
+        <span class="item-tag">From</span>
+        <span class="item-main ellipsis">${esc(fromName)}</span>
+        <span class="item-sub ellipsis">${esc(fromSub)}</span>
+      </span>
+    </button>
+
+    <button type="button" class="item-btn" data-focusable data-focus-id="home-to" data-action="pick-to">
+      <span class="item-icon">${uiIcon("to")}</span>
+      <span class="item-content">
+        <span class="item-tag">To</span>
+        <span class="item-main ellipsis">${esc(toName)}</span>
+        <span class="item-sub ellipsis">${esc(toSub)}</span>
+      </span>
+    </button>
+
+    <button type="button" class="item-btn compact-btn" data-focusable data-focus-id="home-mode" data-action="cycle-mode">
+      <span class="item-icon">${uiIcon(state.mode === "driving" ? "drive" : state.mode === "foot" ? "walk" : "bike")}</span>
+      <span class="mode-row">
+        <span class="item-main">${esc(modeLabel(state.mode))}</span>
+        <span class="mode-arrows">◄ ►</span>
+      </span>
+    </button>
+
+    <button type="button" class="item-btn primary-btn" data-focusable data-focus-id="home-go" data-action="go" ${isRouting ? 'aria-disabled="true"' : ""}>
+      ${esc(goLabel)}
+    </button>
+
+    <div class="section-label">Quick Actions</div>
+    <div class="quick-grid">
+      <button type="button" class="grid-btn" data-focusable data-focus-id="q-saved" data-action="saved">${uiIcon("star")}<span>Saved</span></button>
+      <button type="button" class="grid-btn" data-focusable data-focus-id="q-swap" data-action="swap">${uiIcon("swap")}<span>Swap</span></button>
+      <button type="button" class="grid-btn" data-focusable data-focus-id="q-browse" data-action="browse">${uiIcon("map")}<span>Map</span></button>
+      <button type="button" class="grid-btn" data-focusable data-focus-id="q-keys" data-action="help"><span>Keys</span></button>
+    </div>
+
+    ${recentHtml}
+  `;
+}
+
+function renderSearchView(body: HTMLElement): void {
+  body.innerHTML = `
+    <div class="search-bar">
+      <input
+        id="search-input"
+        type="text"
+        class="text-input"
+        data-focusable
+        data-focus-id="search-input"
+        value="${esc(searchQuery)}"
+        placeholder="Type place name..."
+        autocomplete="off"
+        autocapitalize="words"
+        enterkeyhint="search"
+      />
+      <button type="button" class="item-btn primary-btn compact-btn" data-focusable data-focus-id="search-btn" data-action="do-search">
+        ${uiIcon("search")}<span>Search</span>
+      </button>
+    </div>
+    <div id="search-results"></div>
+  `;
+  renderSearchResultsOnly();
+
+  const input = body.querySelector("#search-input") as HTMLInputElement | null;
+  if (input) {
+    input.addEventListener("input", () => {
+      searchQuery = input.value;
+    });
+  }
+}
+
+function renderSearchResultsOnly(): void {
+  const container = appRoot.querySelector("#search-results");
+  if (!container) return;
+
+  const chunks: string[] = [];
+
+  if (searchStatus) {
+    const cls =
+      searchStatus.kind === "error"
+        ? "status-banner is-error"
+        : searchStatus.kind === "warn"
+          ? "status-banner is-warn"
+          : "status-banner";
+    chunks.push(`<div class="${cls}">${esc(searchStatus.text)}</div>`);
+  }
+
+  if (searchResults.length > 0) {
+    chunks.push(`<div class="section-label">Results</div>`);
+    searchResults.forEach((p, i) => {
+      chunks.push(`
+        <button type="button" class="item-btn compact-btn" data-focusable data-focus-id="sr-${i}" data-action="pick-result" data-index="${i}">
+          <span class="item-content">
+            <span class="item-main ellipsis">${esc(p.name)}</span>
+            <span class="item-sub ellipsis">${esc(p.subtitle)}</span>
+          </span>
+        </button>
+      `);
+    });
+  } else if (searchTarget !== "save" && state.savedPlaces.length > 0 && !searchQuery.trim()) {
+    chunks.push(`<div class="section-label">Saved Places</div>`);
+    state.savedPlaces.forEach((p, i) => {
+      chunks.push(`
+        <button type="button" class="item-btn compact-btn" data-focusable data-focus-id="sp-${i}" data-action="pick-saved" data-index="${i}">
+          <span class="item-icon">${uiIcon("star")}</span>
+          <span class="item-content">
+            <span class="item-main ellipsis">${esc(p.label)}</span>
+            <span class="item-sub ellipsis">${esc(p.name)}</span>
+          </span>
+        </button>
+      `);
+    });
+  }
+
+  container.innerHTML = chunks.join("");
+}
+
+function renderMapView(body: HTMLElement): void {
+  body.classList.add("is-map");
+  body.innerHTML = `
+    <div id="map-viewport" class="map-viewport"></div>
+    <div class="map-hud">
+      <div id="hud-left" class="hud-pill"></div>
+      <div id="hud-right" class="hud-pill">Z${state.lastCenter.zoom}</div>
+    </div>
+    ${highlightedStep ? `<div class="map-step-banner ellipsis">${esc(highlightedStep.label)}</div>` : ""}
+    <div class="map-keys-chip">*+ #- 5Fit</div>
+    <div class="map-attrib">${state.mapStyle === "street" ? "© Esri · HERE · OSM" : "© OpenStreetMap · HOT"}</div>
+  `;
+
+  const vp = body.querySelector("#map-viewport") as HTMLElement;
+  mapRenderer = new MapRenderer(vp, {
+    lat: state.lastCenter.lat,
+    lon: state.lastCenter.lon,
+    zoom: state.lastCenter.zoom,
+    style: state.mapStyle,
+    route: activeRoute,
+    focusPin,
+    highlightedStep,
+  });
+
+  updateMapHud();
+}
+
+function updateMapHud(): void {
+  const left = appRoot.querySelector("#hud-left") as HTMLElement | null;
+  const right = appRoot.querySelector("#hud-right") as HTMLElement | null;
+  if (!left || !right) return;
+  const z = mapRenderer?.getState().zoom ?? state.lastCenter.zoom;
+  right.textContent = `Z${z}`;
+  if (activeRoute) {
+    left.textContent = `${formatDistance(activeRoute.distance)} · ${formatDuration(activeRoute.duration)}${activeRoute.isFallback ? " *" : ""}`;
+    left.classList.toggle("is-fallback", activeRoute.isFallback);
+  } else if (focusPin) {
+    left.textContent = focusPin.name;
+    left.classList.remove("is-fallback");
+  } else {
+    left.textContent = modeLabel(state.mode);
+    left.classList.remove("is-fallback");
+  }
+}
+
+function renderStepsView(body: HTMLElement): void {
+  if (!activeRoute) {
+    body.innerHTML = `
+      <div class="status-banner is-warn">No active route yet.</div>
+      <button type="button" class="item-btn primary-btn" data-focusable data-focus-id="steps-home" data-action="go-home">
+        Plan a Route
+      </button>
+    `;
+    return;
+  }
+
+  const r = activeRoute;
+  body.innerHTML = `
+    <div class="summary-bar">
+      <div class="summary-stats">
+        <span class="headline">${esc(formatDistance(r.distance))} · ${esc(formatDuration(r.duration))}</span>
+        <span class="footnote ellipsis">${esc(modeLabel(r.mode))} · ${esc(r.sourceLabel)}${r.isFallback ? " (offline)" : ""}</span>
+      </div>
+    </div>
+    ${r.steps
+      .map(
+        (step, i) => `
+        <button type="button" class="item-btn step-row" data-focusable data-focus-id="step-${i}" data-action="show-step" data-index="${i}">
+          <span class="step-icon">${maneuverIconSvg(step.maneuverType, step.modifier)}</span>
+          <span class="item-content">
+            <span class="item-main">${esc(step.instruction)}</span>
+            ${step.road && !step.instruction.toLowerCase().includes(step.road.toLowerCase()) ? `<span class="item-sub ellipsis">${esc(step.road)}</span>` : ""}
+          </span>
+          ${step.distance > 0 ? `<span class="step-dist">${esc(formatDistance(step.distance))}</span>` : ""}
+        </button>
+      `,
+      )
+      .join("")}
+  `;
+}
+
+function renderPlacesView(body: HTMLElement): void {
+  const list = state.savedPlaces
+    .map(
+      (p, i) => `
+      <button type="button" class="item-btn" data-focusable data-focus-id="saved-${i}" data-action="open-saved" data-index="${i}">
+        <span class="item-icon">${uiIcon("star")}</span>
+        <span class="item-content">
+          <span class="item-main ellipsis">${esc(p.label)}</span>
+          <span class="item-sub ellipsis">${esc(p.name)}</span>
+        </span>
+      </button>
+    `,
+    )
+    .join("");
+
+  body.innerHTML = `
+    <button type="button" class="item-btn primary-btn compact-btn" data-focusable data-focus-id="places-add" data-action="add-saved">
+      + Add Saved Place
+    </button>
+    ${list || `<div class="status-banner">No saved places yet. Save Home, Work, or frequent stops.</div>`}
+  `;
+}
+
+function renderOverlays(): void {
+  appRoot.querySelector(".overlay-menu")?.remove();
+  appRoot.querySelector(".overlay-modal-backdrop")?.remove();
+
+  if (menuOpen) {
+    const el = document.createElement("div");
+    el.className = "overlay-menu";
+    el.setAttribute("role", "menu");
+    el.innerHTML = menuOptions
+      .map(
+        (opt, i) => `
+        <button type="button" class="menu-item ${opt.danger ? "is-danger" : ""}" data-focusable data-focus-id="menu-${esc(opt.id)}" data-index="${i}">
+          <span class="ellipsis">${esc(opt.label)}</span>
+          ${opt.hint ? `<span class="menu-hint">${esc(opt.hint)}</span>` : ""}
+        </button>
+      `,
+      )
+      .join("");
+    appRoot.appendChild(el);
+    bindMenuFocus();
+  }
+
+  if (activeModal) {
+    const backdrop = document.createElement("div");
+    backdrop.className = "overlay-modal-backdrop";
+    backdrop.setAttribute("role", "dialog");
+    backdrop.setAttribute("aria-modal", "true");
+    const hasInput = activeModal.inputPlaceholder !== undefined;
+    backdrop.innerHTML = `
+      <div class="modal-card">
+        <div class="modal-title">${esc(activeModal.title)}</div>
+        <div class="modal-msg">${esc(activeModal.message)}</div>
+        ${
+          hasInput
+            ? `<input id="modal-input" type="text" class="text-input" data-focusable data-focus-id="modal-input" value="${esc(activeModal.inputValue ?? "")}" placeholder="${esc(activeModal.inputPlaceholder ?? "")}" />`
+            : ""
+        }
+        <div class="modal-actions">
+          ${activeModal.actions
+            .map(
+              (a, i) => `
+              <button type="button" class="item-btn compact-btn ${a.primary ? "primary-btn" : ""} ${a.danger ? "danger-btn" : ""}" data-focusable data-focus-id="modal-${esc(a.id)}" data-index="${i}">
+                <span class="item-content" style="text-align:center;">${esc(a.label)}</span>
+              </button>
+            `,
+            )
+            .join("")}
+        </div>
+      </div>
+    `;
+    appRoot.appendChild(backdrop);
+
+    const card = backdrop.querySelector(".modal-card") as HTMLElement;
+    const input = backdrop.querySelector("#modal-input") as HTMLInputElement | null;
+    focus.setScope(
+      {
+        id: "modal",
+        container: card,
+        layout: "list",
+        wrap: true,
+        onActivate: (target) => {
+          if (target.id === "modal-input") {
+            const firstAction = activeModal?.actions[0];
+            firstAction?.onSelect(input?.value ?? "");
+            return;
+          }
+          const idx = Number(target.dataset.index);
+          const action = activeModal?.actions[idx];
+          action?.onSelect(input?.value);
+        },
+      },
+      hasInput ? "modal-input" : `modal-${activeModal.actions[0]?.id ?? ""}`,
+    );
+  }
+}
+
+function bindMenuFocus(): void {
+  const menuEl = appRoot.querySelector(".overlay-menu") as HTMLElement | null;
+  if (!menuEl) return;
+  focus.setScope(
+    {
+      id: "menu",
+      container: menuEl,
+      layout: "list",
+      wrap: true,
+      onActivate: (el) => {
+        const idx = Number(el.dataset.index);
+        menuOptions[idx]?.action();
+      },
+    },
+    menuOptions[0] ? `menu-${menuOptions[0].id}` : null,
+  );
+}
+
+function bindCurrentViewFocus(preferredId?: string | null): void {
+  const body = appRoot.querySelector(".view-body") as HTMLElement | null;
+  if (!body) return;
+
+  if (currentView === "home") {
+    focus.setScope(
+      {
+        id: "home",
+        container: body,
+        layout: "list",
+        wrap: true,
+        onLeftRight: (dir, el) => {
+          if (el.dataset.action === "cycle-mode") {
+            state.mode = nextMode(state.mode, dir);
+            persist();
+            renderApp("home-mode");
+            return true;
+          }
+          // Treat the 2x2 quick grid inside Home with clean Z-navigation!
+          const gridItems = Array.from(body.querySelectorAll<HTMLElement>(".quick-grid [data-focusable]"));
+          const gIdx = gridItems.indexOf(el);
+          if (gIdx >= 0) {
+            const nextEl = gridItems[(gIdx + dir + gridItems.length) % gridItems.length];
+            const allItems = Array.from(body.querySelectorAll<HTMLElement>("[data-focusable]"));
+            focus.focusIndex(allItems.indexOf(nextEl), true);
+            return true;
+          }
+          return false;
+        },
+        onActivate: (el) => {
+          const action = el.dataset.action;
+          if (action === "pick-from") openSearch("from");
+          else if (action === "pick-to") openSearch("to");
+          else if (action === "cycle-mode") {
+            state.mode = nextMode(state.mode, 1);
+            persist();
+            renderApp("home-mode");
+          } else if (action === "go") {
+            if (!isRouting) void startRouteAndOpenMap();
+          } else if (action === "saved") {
+            navigate("places");
+          } else if (action === "swap") {
+            const tmp = state.from;
+            state.from = state.to;
+            state.to = tmp;
+            persist();
+            renderApp("q-swap");
+            showToast("Swapped From ↔ To");
+          } else if (action === "browse") {
+            activeRoute = null;
+            focusPin = state.to ?? state.from ?? null;
+            highlightedStep = null;
+            navigate("map");
+          } else if (action === "help") {
+            showHelpModal();
+          } else if (action === "recent") {
+            const idx = Number(el.dataset.index);
+            const r = state.recentRoutes[idx];
+            if (r) {
+              state.from = r.from;
+              state.to = r.to;
+              state.mode = r.mode;
+              persist();
+              void startRouteAndOpenMap();
+            }
+          }
+        },
+      },
+      preferredId,
+    );
+    return;
+  }
+
+  if (currentView === "search") {
+    focus.setScope(
+      {
+        id: "search",
+        container: body,
+        layout: "list",
+        wrap: true,
+        onActivate: (el) => {
+          const action = el.dataset.action;
+          if (el.id === "search-input" || action === "do-search") {
+            const input = body.querySelector("#search-input") as HTMLInputElement | null;
+            void runSearch(input?.value ?? searchQuery);
+          } else if (action === "pick-result") {
+            const place = searchResults[Number(el.dataset.index)];
+            if (place) selectPlaceForTarget(place);
+          } else if (action === "pick-saved") {
+            const place = state.savedPlaces[Number(el.dataset.index)];
+            if (place) selectPlaceForTarget(place);
+          }
+        },
+      },
+      preferredId ?? "search-input",
+    );
+    return;
+  }
+
+  if (currentView === "map") {
+    focus.setScope({
+      id: "map",
+      container: body,
+      layout: "list",
+      onCustomKey: (e) => {
+        if (!mapRenderer) return false;
+        let handled = false;
+        if (e.key === "ArrowUp" || e.key === "2") {
+          mapRenderer.panBy(0, -MAP_PAN_PX);
+          handled = true;
+        } else if (e.key === "ArrowDown" || e.key === "8") {
+          mapRenderer.panBy(0, MAP_PAN_PX);
+          handled = true;
+        } else if (e.key === "ArrowLeft" || e.key === "4") {
+          mapRenderer.panBy(-MAP_PAN_PX, 0);
+          handled = true;
+        } else if (e.key === "ArrowRight" || e.key === "6") {
+          mapRenderer.panBy(MAP_PAN_PX, 0);
+          handled = true;
+        } else if (e.key === "*" || e.key === "1" || e.key === "+" || e.key === "=") {
+          mapRenderer.zoomBy(1);
+          handled = true;
+        } else if (e.key === "#" || e.key === "3" || e.key === "-") {
+          mapRenderer.zoomBy(-1);
+          handled = true;
+        } else if (e.key === "5" || e.key === "0") {
+          highlightedStep = null;
+          appRoot.querySelector(".map-step-banner")?.remove();
+          mapRenderer.fitActive();
+          showToast("Centered");
+          handled = true;
+        } else if (e.key === "Enter") {
+          if (activeRoute) {
+            navigate("steps");
+          } else {
+            openSearch("to");
+          }
+          handled = true;
+        }
+
+        if (handled) {
+          e.preventDefault();
+          updateMapHud();
+          syncLastCenterFromMap();
+        }
+        return handled;
+      },
+    });
+    return;
+  }
+
+  if (currentView === "steps") {
+    focus.setScope(
+      {
+        id: "steps",
+        container: body,
+        layout: "list",
+        wrap: true,
+        onActivate: (el) => {
+          const action = el.dataset.action;
+          if (action === "go-home") {
+            navigate("home", false);
+            return;
+          }
+          if (action === "show-step" && activeRoute) {
+            const idx = Number(el.dataset.index);
+            const step = activeRoute.steps[idx];
+            if (step) {
+              highlightedStep = {
+                lat: step.lat,
+                lon: step.lon,
+                label: `${idx + 1}. ${step.instruction}`,
+              };
+              state.lastCenter = { lat: step.lat, lon: step.lon, zoom: 16 };
+              persist();
+              previousView = "steps";
+              currentView = "map";
+              renderApp();
+            }
+          }
+        },
+      },
+      preferredId,
+    );
+    return;
+  }
+
+  if (currentView === "places") {
+    focus.setScope(
+      {
+        id: "places",
+        container: body,
+        layout: "list",
+        wrap: true,
+        onActivate: (el) => {
+          const action = el.dataset.action;
+          if (action === "add-saved") {
+            openSearch("save");
+            return;
+          }
+          if (action === "open-saved") {
+            const idx = Number(el.dataset.index);
+            const p = state.savedPlaces[idx];
+            if (!p) return;
+            openModal({
+              title: p.label,
+              message: `${p.name}\n${p.subtitle}`,
+              actions: [
+                {
+                  id: "use-to",
+                  label: "Set as Dest (To)",
+                  primary: true,
+                  onSelect: () => {
+                    state.to = p;
+                    persist();
+                    closeModal();
+                    navigate("home", false);
+                    showToast(`To: ${p.label}`);
+                  },
+                },
+                {
+                  id: "use-from",
+                  label: "Set as Start (From)",
+                  onSelect: () => {
+                    state.from = p;
+                    persist();
+                    closeModal();
+                    navigate("home", false);
+                    showToast(`From: ${p.label}`);
+                  },
+                },
+                {
+                  id: "show-map",
+                  label: "Show on Map",
+                  onSelect: () => {
+                    activeRoute = null;
+                    focusPin = p;
+                    highlightedStep = null;
+                    state.lastCenter = { lat: p.lat, lon: p.lon, zoom: 15 };
+                    persist();
+                    closeModal();
+                    navigate("map");
+                  },
+                },
+                {
+                  id: "delete",
+                  label: "Delete",
+                  danger: true,
+                  onSelect: () => {
+                    state.savedPlaces = state.savedPlaces.filter((item) => item.id !== p.id || item.label !== p.label);
+                    persist();
+                    closeModal();
+                    renderApp();
+                    showToast(`Removed ${p.label}`);
+                  },
+                },
+              ],
+            });
+          }
+        },
+      },
+      preferredId,
+    );
+  }
+}
+
+function renderApp(preferredFocusId?: string | null): void {
+  mapRenderer = null;
+  const keys = getSoftKeys();
+
+  appRoot.innerHTML = `
+    <header class="app-header">
+      <div class="header-title-wrap">
+        <span class="header-title">${esc(getHeaderTitle())}</span>
+      </div>
+    </header>
+    <main class="view-body"></main>
+    <footer class="softkey-bar" aria-label="Soft keys">
+      <span class="sk-label sk-left">${esc(keys.left)}</span>
+      <span class="sk-label sk-center">${esc(keys.center)}</span>
+      <span class="sk-label sk-right">${esc(keys.right)}</span>
+    </footer>
+  `;
+
+  const body = appRoot.querySelector(".view-body") as HTMLElement;
+  switch (currentView) {
+    case "home":
+      renderHomeView(body);
+      break;
+    case "search":
+      renderSearchView(body);
+      break;
+    case "map":
+      renderMapView(body);
+      break;
+    case "steps":
+      renderStepsView(body);
+      break;
+    case "places":
+      renderPlacesView(body);
+      break;
+  }
+
+  if (toastText) {
+    const el = document.createElement("div");
+    el.className = "toast";
+    el.textContent = toastText;
+    appRoot.appendChild(el);
+  }
+
+  updateHeaderAndSoftKeys();
+  renderOverlays();
+  if (!menuOpen && !activeModal) {
+    bindCurrentViewFocus(preferredFocusId);
+  }
+}
+
+// Handle resize cleanly (e.g. DevTools viewport toggle 240x320 <-> 128x160).
+window.addEventListener("resize", () => {
+  mapRenderer?.render();
+  updateHeaderAndSoftKeys();
+});
+
+// Boot widget
+focus.attach();
+pushSentinelHistory();
+renderApp();
