@@ -2,7 +2,7 @@ export type TravelMode = "driving" | "foot" | "bike";
 
 export type MapStyle = "street" | "hot";
 
-export type ViewName = "home" | "search" | "map" | "steps" | "places";
+export type ViewName = "home" | "search" | "map" | "steps" | "places" | "import";
 
 export interface Place {
   id: string;

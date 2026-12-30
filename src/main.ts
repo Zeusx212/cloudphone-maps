@@ -7,9 +7,21 @@ import {
   nextMode,
   searchPlaces,
 } from "./api";
+import { getSyncApiBase, setSyncApiBase } from "./config";
 import { FocusManager } from "./focusManager";
+import {
+  buildDirectWidgetShareUrl,
+  endpointToDirectPlace,
+  isAllowedGoogleMapsUrl,
+  isShortGoogleMapsUrl,
+  parseEndpoint,
+  parseGoogleMapsInput,
+  type ParsedEndpoint,
+  type ParsedGmapsRoute,
+} from "./gmapsParser";
 import { maneuverIconSvg, uiIcon } from "./icons";
 import { computeFitView, MapRenderer } from "./mapEngine";
+import { createShareCode, fetchShareCode } from "./syncClient";
 import {
   clearAllStorage,
   createDefaultState,
@@ -40,6 +52,10 @@ let focusPin: Place | null = null;
 let highlightedStep: { lat: number; lon: number; label: string } | null = null;
 let mapRenderer: MapRenderer | null = null;
 
+let importCodeValue = "";
+let importUrlValue = "";
+let importStatus: { text: string; kind: "info" | "warn" | "error" } | null = null;
+let isImporting = false;
 let menuOpen = false;
 let menuOptions: MenuOption[] = [];
 let activeModal: ModalConfig | null = null;
@@ -133,6 +149,8 @@ function getHeaderTitle(): string {
       return "Steps";
     case "places":
       return "Saved";
+    case "import":
+      return "Import";
   }
 }
 
@@ -150,6 +168,8 @@ function getSoftKeys(): { left: string; center: string; right: string } {
       return { left: "Menu", center: "Show", right: "Back" };
     case "places":
       return { left: "Menu", center: "Select", right: "Back" };
+    case "import":
+      return { left: "Menu", center: "Load", right: "Back" };
   }
 }
 
@@ -353,6 +373,28 @@ function buildMenuOptions(): MenuOption[] {
     });
   }
 
+  if (currentView !== "import") {
+    opts.push({
+      id: "m-import",
+      label: "Import Route",
+      hint: "Code/URL",
+      action: () => {
+        closeMenu();
+        openImportView();
+      },
+    });
+  }
+
+  opts.push({
+    id: "m-relay",
+    label: "Sync Relay",
+    hint: getSyncApiBase() ? "Set" : "Off",
+    action: () => {
+      closeMenu();
+      promptSyncRelayUrl();
+    },
+  });
+
   opts.push({
     id: "m-help",
     label: "Key Controls",
@@ -474,6 +516,231 @@ function promptSavePlace(place: Place): void {
       },
       { id: "cancel", label: "Cancel", onSelect: () => closeModal() },
     ],
+  });
+}
+
+function promptSyncRelayUrl(): void {
+  const current = getSyncApiBase();
+  openModal({
+    title: "Sync Relay URL",
+    message: "Optional Cloudflare Worker HTTPS URL for 4-digit codes & maps.app.goo.gl links:",
+    inputPlaceholder: "https://...workers.dev",
+    inputValue: current,
+    actions: [
+      {
+        id: "save-relay",
+        label: "Save Relay",
+        primary: true,
+        onSelect: (val) => {
+          const clean = (val || "").trim();
+          if (clean && !/^https:\/\//i.test(clean)) {
+            showToast("Must start with https://");
+            return;
+          }
+          setSyncApiBase(clean);
+          closeModal();
+          showToast(clean ? "Sync relay saved" : "Sync relay cleared");
+          if (currentView === "import") renderApp();
+        },
+      },
+      {
+        id: "clear-relay",
+        label: "Disable Relay",
+        onSelect: () => {
+          setSyncApiBase("");
+          closeModal();
+          showToast("Relay disabled");
+          if (currentView === "import") renderApp();
+        },
+      },
+      { id: "cancel", label: "Cancel", onSelect: () => closeModal() },
+    ],
+  });
+}
+
+function openImportView(): void {
+  importStatus = getSyncApiBase()
+    ? { text: "Enter 4-digit code or paste a Google Maps link.", kind: "info" }
+    : { text: "Paste a full Google Maps link, or set Sync Relay in Menu for 4-digit codes.", kind: "warn" };
+  navigate("import");
+}
+
+async function resolveEndpointToPlace(ep: ParsedEndpoint, fallbackLabel: string): Promise<Place | null> {
+  const direct = endpointToDirectPlace(ep, fallbackLabel);
+  if (direct && !ep.query) return direct;
+  if (ep.query) {
+    const matches = await searchPlaces(ep.query, state.lastCenter);
+    if (matches.length > 0) return matches[0];
+  }
+  return direct;
+}
+
+async function applyParsedRoute(parsed: ParsedGmapsRoute): Promise<void> {
+  isImporting = true;
+  importStatus = { text: "Resolving route places...", kind: "info" };
+  if (currentView === "import") renderImportStatusOnly();
+
+  try {
+    const [fromPlace, toPlace] = await Promise.all([
+      parsed.from ? resolveEndpointToPlace(parsed.from, "Start") : Promise.resolve(null),
+      parsed.to ? resolveEndpointToPlace(parsed.to, "Destination") : Promise.resolve(null),
+    ]);
+
+    if (!fromPlace && !toPlace) {
+      importStatus = { text: "Could not find those locations.", kind: "error" };
+      isImporting = false;
+      if (currentView === "import") renderImportStatusOnly();
+      else showToast("Route places not found");
+      return;
+    }
+
+    if (fromPlace) state.from = fromPlace;
+    if (toPlace) state.to = toPlace;
+    state.mode = parsed.mode;
+    persist();
+    isImporting = false;
+    importStatus = null;
+    await startRouteAndOpenMap();
+  } catch {
+    isImporting = false;
+    importStatus = { text: "Failed to resolve route. Retry.", kind: "error" };
+    if (currentView === "import") renderImportStatusOnly();
+    else showToast("Import failed");
+  }
+}
+
+async function handleImportCode(rawCode: string): Promise<void> {
+  const clean = rawCode.replace(/\D/g, "").slice(0, 4);
+  importCodeValue = clean;
+  if (clean.length !== 4) {
+    importStatus = { text: "Enter a 4-digit numeric code.", kind: "warn" };
+    renderImportStatusOnly();
+    return;
+  }
+  const relay = getSyncApiBase();
+  if (!relay) {
+    importStatus = { text: "Set Sync Relay URL in Menu first (for 4-digit codes).", kind: "warn" };
+    renderImportStatusOnly();
+    return;
+  }
+  isImporting = true;
+  importStatus = { text: `Loading code ${clean}...`, kind: "info" };
+  renderImportStatusOnly();
+  try {
+    const resp = await fetchShareCode(relay, clean);
+    importCodeValue = "";
+    await applyParsedRoute(resp.route);
+  } catch (err) {
+    isImporting = false;
+    importStatus = { text: err instanceof Error ? err.message : "Code lookup failed.", kind: "error" };
+    renderImportStatusOnly();
+  }
+}
+
+async function handleImportUrl(rawUrl: string): Promise<void> {
+  const clean = rawUrl.trim();
+  importUrlValue = clean;
+  if (!clean) {
+    importStatus = { text: "Paste a Google Maps link or lat,lon.", kind: "warn" };
+    renderImportStatusOnly();
+    return;
+  }
+
+  if (isShortGoogleMapsUrl(clean)) {
+    const relay = getSyncApiBase();
+    if (!relay) {
+      importStatus = { text: "Short links (maps.app.goo.gl) need Sync Relay in Menu.", kind: "warn" };
+      renderImportStatusOnly();
+      return;
+    }
+    isImporting = true;
+    importStatus = { text: "Expanding short link...", kind: "info" };
+    renderImportStatusOnly();
+    try {
+      const resp = await createShareCode(relay, clean);
+      importUrlValue = "";
+      await applyParsedRoute(resp.route);
+    } catch (err) {
+      isImporting = false;
+      importStatus = { text: err instanceof Error ? err.message : "Could not expand link.", kind: "error" };
+      renderImportStatusOnly();
+    }
+    return;
+  }
+
+  const parsed = parseGoogleMapsInput(clean);
+  if (!parsed || (!parsed.from && !parsed.to)) {
+    importStatus = { text: "Link not recognized. Use a Google Maps directions link or lat,lon.", kind: "error" };
+    renderImportStatusOnly();
+    return;
+  }
+  importUrlValue = "";
+  await applyParsedRoute(parsed);
+}
+
+function renderImportStatusOnly(): void {
+  const el = appRoot.querySelector("#import-status");
+  if (!el) return;
+  if (!importStatus) {
+    el.innerHTML = "";
+    return;
+  }
+  const cls =
+    importStatus.kind === "error"
+      ? "status-banner is-error"
+      : importStatus.kind === "warn"
+        ? "status-banner is-warn"
+        : "status-banner";
+  el.innerHTML = `<div class="${cls}">${esc(importStatus.text)}</div>`;
+}
+
+function renderImportView(body: HTMLElement): void {
+  const relaySet = Boolean(getSyncApiBase());
+  body.innerHTML = `
+    <div id="import-status"></div>
+    <div class="section-label">4-Digit Code ${relaySet ? "" : "(Needs Relay)"}</div>
+    <input
+      id="import-code-input"
+      type="tel"
+      inputmode="numeric"
+      maxlength="4"
+      class="text-input"
+      data-focusable
+      data-focus-id="imp-code"
+      value="${esc(importCodeValue)}"
+      placeholder="e.g. 4829"
+      autocomplete="off"
+    />
+    <button type="button" class="item-btn primary-btn compact-btn" data-focusable data-focus-id="imp-code-btn" data-action="load-code">
+      Load Code
+    </button>
+
+    <div class="section-label">Google Maps Link / Coords</div>
+    <input
+      id="import-url-input"
+      type="url"
+      class="text-input"
+      data-focusable
+      data-focus-id="imp-url"
+      value="${esc(importUrlValue)}"
+      placeholder="google.com/maps/dir/..."
+      autocomplete="off"
+    />
+    <button type="button" class="item-btn compact-btn" data-focusable data-focus-id="imp-url-btn" data-action="load-url">
+      Parse & Navigate
+    </button>
+    <div class="footnote" style="padding:2px;">Tip: Open <b>#send</b> on your phone/PC to generate a code or share link.</div>
+  `;
+  renderImportStatusOnly();
+
+  const codeEl = body.querySelector("#import-code-input") as HTMLInputElement | null;
+  codeEl?.addEventListener("input", () => {
+    importCodeValue = codeEl.value.replace(/\D/g, "").slice(0, 4);
+    codeEl.value = importCodeValue;
+  });
+  const urlEl = body.querySelector("#import-url-input") as HTMLInputElement | null;
+  urlEl?.addEventListener("input", () => {
+    importUrlValue = urlEl.value;
   });
 }
 
@@ -712,8 +979,8 @@ function renderHomeView(body: HTMLElement): void {
     <div class="quick-grid">
       <button type="button" class="grid-btn" data-focusable data-focus-id="q-saved" data-action="saved">${uiIcon("star")}<span>Saved</span></button>
       <button type="button" class="grid-btn" data-focusable data-focus-id="q-swap" data-action="swap">${uiIcon("swap")}<span>Swap</span></button>
+      <button type="button" class="grid-btn" data-focusable data-focus-id="q-import" data-action="import"><span>Import</span></button>
       <button type="button" class="grid-btn" data-focusable data-focus-id="q-browse" data-action="browse">${uiIcon("map")}<span>Map</span></button>
-      <button type="button" class="grid-btn" data-focusable data-focus-id="q-keys" data-action="help"><span>Keys</span></button>
     </div>
 
     ${recentHtml}
@@ -1048,6 +1315,8 @@ function bindCurrentViewFocus(preferredId?: string | null): void {
             focusPin = state.to ?? state.from ?? null;
             highlightedStep = null;
             navigate("map");
+          } else if (action === "import") {
+            openImportView();
           } else if (action === "help") {
             showHelpModal();
           } else if (action === "recent") {
@@ -1182,6 +1451,30 @@ function bindCurrentViewFocus(preferredId?: string | null): void {
     return;
   }
 
+  if (currentView === "import") {
+    focus.setScope(
+      {
+        id: "import",
+        container: body,
+        layout: "list",
+        wrap: true,
+        onActivate: (el) => {
+          if (isImporting) return;
+          const action = el.dataset.action;
+          if (el.id === "import-code-input" || action === "load-code") {
+            const input = body.querySelector("#import-code-input") as HTMLInputElement | null;
+            void handleImportCode(input?.value ?? importCodeValue);
+          } else if (el.id === "import-url-input" || action === "load-url") {
+            const input = body.querySelector("#import-url-input") as HTMLInputElement | null;
+            void handleImportUrl(input?.value ?? importUrlValue);
+          }
+        },
+      },
+      preferredId ?? "imp-code",
+    );
+    return;
+  }
+
   if (currentView === "places") {
     focus.setScope(
       {
@@ -1296,6 +1589,9 @@ function renderApp(preferredFocusId?: string | null): void {
     case "places":
       renderPlacesView(body);
       break;
+    case "import":
+      renderImportView(body);
+      break;
   }
 
   if (toastText) {
@@ -1312,13 +1608,190 @@ function renderApp(preferredFocusId?: string | null): void {
   }
 }
 
-// Handle resize cleanly (e.g. DevTools viewport toggle 240x320 <-> 128x160).
-window.addEventListener("resize", () => {
-  mapRenderer?.render();
-  updateHeaderAndSoftKeys();
+function renderSendPage(): void {
+  const widgetBase = `${window.location.origin}${window.location.pathname}`;
+  const currentRelay = getSyncApiBase();
+
+  appRoot.innerHTML = `
+    <div class="send-page">
+      <div class="send-card">
+        <div class="send-heading">Send Route to HMD 110 4G</div>
+        <div class="send-desc">
+          Paste any Google Maps directions or place link from your phone or PC to send it to your Cloud Phone Maps widget.
+        </div>
+
+        <label class="send-label" for="send-url">Google Maps Link</label>
+        <input
+          id="send-url"
+          class="send-input"
+          type="url"
+          placeholder="https://www.google.com/maps/dir/... or maps.app.goo.gl/..."
+        />
+
+        <label class="send-label" for="send-relay">Sync Relay URL (Optional — for 4-digit codes & short links)</label>
+        <input
+          id="send-relay"
+          class="send-input"
+          type="url"
+          value="${esc(currentRelay)}"
+          placeholder="https://cloudphone-maps-sync.<you>.workers.dev"
+        />
+
+        <button id="send-submit" type="button" class="send-btn">Create Route Code / Link</button>
+        <div id="send-output"></div>
+        <a class="send-btn is-secondary" style="text-align:center;text-decoration:none;display:flex;align-items:center;justify-content:center;" href="${esc(widgetBase)}">
+          Open Maps Widget
+        </a>
+      </div>
+    </div>
+  `;
+
+  const urlInput = appRoot.querySelector("#send-url") as HTMLInputElement;
+  const relayInput = appRoot.querySelector("#send-relay") as HTMLInputElement;
+  const submitBtn = appRoot.querySelector("#send-submit") as HTMLButtonElement;
+  const outEl = appRoot.querySelector("#send-output") as HTMLElement;
+
+  submitBtn.addEventListener("click", async () => {
+    const raw = urlInput.value.trim();
+    const relay = relayInput.value.trim().replace(/\/+$/, "");
+    if (!raw) {
+      outEl.innerHTML = `<div class="status-banner is-warn">Paste a Google Maps link first.</div>`;
+      return;
+    }
+    if (relay && /^https:\/\//i.test(relay)) {
+      setSyncApiBase(relay);
+    }
+
+    submitBtn.disabled = true;
+    outEl.innerHTML = `<div class="status-banner">Processing link...</div>`;
+
+    try {
+      if (relay) {
+        if (!isAllowedGoogleMapsUrl(raw)) {
+          outEl.innerHTML = `<div class="status-banner is-error">Please paste a Google Maps URL.</div>`;
+          return;
+        }
+        const resp = await createShareCode(relay, raw);
+        const directUrl = buildDirectWidgetShareUrl(widgetBase, resp.route);
+        outEl.innerHTML = `
+          <div class="send-code-box">
+            <div class="send-label">Enter on HMD 110 4G → Import</div>
+            <div class="send-code-digits">${esc(resp.code)}</div>
+            <div class="send-desc" style="margin-top:4px;">Valid for 24 hours</div>
+          </div>
+          <div class="send-label" style="margin-top:10px;">Direct Link</div>
+          <div class="send-url-out">${esc(directUrl)}</div>
+          <button id="copy-direct" type="button" class="send-btn is-secondary" style="width:100%;margin-top:6px;">Copy Direct Link</button>
+        `;
+        outEl.querySelector("#copy-direct")?.addEventListener("click", async () => {
+          await navigator.clipboard?.writeText(directUrl).catch(() => {});
+          showToast("Copied link");
+        });
+        return;
+      }
+
+      if (isShortGoogleMapsUrl(raw)) {
+        outEl.innerHTML = `
+          <div class="status-banner is-warn">
+            Shortened <b>maps.app.goo.gl</b> links cannot be expanded in the browser due to CORS.
+            Open the link first and copy the full <b>google.com/maps/dir/...</b> URL — or enter your Cloudflare Worker Sync Relay URL above for 4-digit codes.
+          </div>
+        `;
+        return;
+      }
+
+      const parsed = parseGoogleMapsInput(raw);
+      if (!parsed || (!parsed.from && !parsed.to)) {
+        outEl.innerHTML = `<div class="status-banner is-error">Could not find origin or destination in that URL.</div>`;
+        return;
+      }
+      const directUrl = buildDirectWidgetShareUrl(widgetBase, parsed);
+      const summary = [
+        parsed.from ? `From: ${parsed.from.raw}` : null,
+        parsed.to ? `To: ${parsed.to.raw}` : null,
+        `Mode: ${parsed.mode}`,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      outEl.innerHTML = `
+        <div class="status-banner">${esc(summary)}</div>
+        <div class="send-label" style="margin-top:8px;">Direct Widget Link (no server needed)</div>
+        <div class="send-url-out">${esc(directUrl)}</div>
+        <button id="copy-direct" type="button" class="send-btn is-secondary" style="width:100%;margin-top:6px;">Copy Direct Link</button>
+        <div class="send-desc" style="margin-top:6px;">Tip: Deploy <code>worker/</code> on Cloudflare Workers (free) and paste its URL above to get 4-digit codes & short-link support.</div>
+      `;
+      outEl.querySelector("#copy-direct")?.addEventListener("click", async () => {
+        await navigator.clipboard?.writeText(directUrl).catch(() => {});
+        showToast("Copied link");
+      });
+    } catch (err) {
+      outEl.innerHTML = `<div class="status-banner is-error">${esc(err instanceof Error ? err.message : "Failed to process link.")}</div>`;
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+}
+
+async function handleInitialQueryImport(): Promise<void> {
+  const params = new URLSearchParams(window.location.search);
+  const code = params.get("code");
+  const gmaps = params.get("gmaps");
+  const fromRaw = params.get("from");
+  const toRaw = params.get("to");
+  const modeRaw = params.get("mode");
+
+  if (!code && !gmaps && !fromRaw && !toRaw) return;
+
+  // Clean URL bar so refreshing doesn't re-trigger import forever.
+  window.history.replaceState({ cpMaps: "root" }, "", window.location.pathname);
+
+  if (code) {
+    importCodeValue = code.replace(/\D/g, "").slice(0, 4);
+    openImportView();
+    await handleImportCode(importCodeValue);
+    return;
+  }
+
+  if (gmaps) {
+    openImportView();
+    await handleImportUrl(gmaps);
+    return;
+  }
+
+  const parsed: ParsedGmapsRoute = {
+    from: parseEndpoint(fromRaw),
+    to: parseEndpoint(toRaw),
+    mode: modeRaw === "foot" || modeRaw === "walking" ? "foot" : modeRaw === "bike" || modeRaw === "bicycling" ? "bike" : "driving",
+    isShortLink: false,
+    originalUrl: "",
+  };
+  if (parsed.from || parsed.to) {
+    await applyParsedRoute(parsed);
+  }
+}
+
+// Boot widget OR #send companion page
+window.addEventListener("hashchange", () => {
+  if (window.location.hash === "#send") {
+    focus.detach();
+    document.title = "Send Route · Maps";
+    renderSendPage();
+  }
 });
 
-// Boot widget
-focus.attach();
-pushSentinelHistory();
-renderApp();
+const spBoot = new URLSearchParams(window.location.search);
+if (window.location.hash === "#send" || spBoot.get("send") === "1") {
+  document.title = "Send Route · Maps";
+  renderSendPage();
+} else {
+  // Handle resize cleanly (e.g. DevTools viewport toggle 240x320 <-> 128x160).
+  window.addEventListener("resize", () => {
+    mapRenderer?.render();
+    updateHeaderAndSoftKeys();
+  });
+
+  focus.attach();
+  pushSentinelHistory();
+  renderApp();
+  void handleInitialQueryImport();
+}
